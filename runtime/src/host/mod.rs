@@ -5,9 +5,11 @@ pub mod bitmap_font;
 pub mod ddraw;
 pub mod dinput;
 pub mod disc;
+mod folder_names;
 pub mod gamepad;
 mod gl;
 pub mod glide;
+pub mod hotkeys;
 mod glide_gl;
 mod glide_raster;
 mod kernel32;
@@ -16,6 +18,7 @@ mod other;
 pub mod pool;
 pub mod registry;
 pub mod script;
+pub mod threads;
 pub mod timers;
 mod user32;
 pub mod video;
@@ -256,6 +259,8 @@ pub struct State {
     pub window_procedure: u32,
     pub messages: VecDeque<(u32, u32, u32)>,
     pub pointer: (u32, u32),
+    /// The real mouse's buttons and wheel, also without a window, for scripts.
+    pub mouse: video::Mouse,
     pub pad: gamepad::Pad,
     /// The clock's last value, and how many reads in a row have returned it.
     pub clock_reads: (u32, u32),
@@ -323,6 +328,7 @@ impl State {
             window_procedure: 0,
             messages: VecDeque::new(),
             pointer: (320, 240),
+            mouse: video::Mouse::default(),
             pad: gamepad::Pad::default(),
             clock_reads: (0, 0),
             display: (640, 480),
@@ -486,8 +492,7 @@ impl Cpu {
 
     /// A pointer to a host function, for GetProcAddress and for COM tables.
     pub fn thunk(&mut self, name: &str, function: Option<GuestFn>) -> u32 {
-        self.imports.push(Host { name: name.to_string(), function });
-        IMPORT_BASE + self.imports.len() as u32 - 1
+        IMPORT_BASE + self.imports.push(Host { name: name.to_string(), function }) as u32
     }
 
     /// Runs a DLL's start-up routine once, as Windows does when it loads one.
@@ -511,7 +516,7 @@ impl Cpu {
 /// The Rust version of an import, if there is one yet.
 pub fn find(dll: &str, name: &str) -> Option<GuestFn> {
     match dll {
-        "kernel32.dll" => kernel32::find(name),
+        "kernel32.dll" => threads::find_kernel32(name).or_else(|| kernel32::find(name)),
         "user32.dll" => user32::find_user(name),
         "gdi32.dll" => user32::find_gdi(name),
         "ddraw.dll" => ddraw::find(name),

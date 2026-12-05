@@ -34,7 +34,7 @@ pub struct Cpu {
     pub fpu_control: u16,
     pub memory: *mut u8,
     pub functions: HashMap<u32, GuestFn>,
-    pub imports: Vec<Host>,
+    pub imports: Imports,
     pub host: Box<crate::host::State>,
     /// Prints every call to the runtime, when RECOMP_TRACE is set.
     pub trace: bool,
@@ -61,7 +61,7 @@ pub fn test_cpu() -> Cpu {
         st: [0.0; 8], top: 0, c0: false, c1: false, c2: false, c3: false, fpu_control: 0x27f,
         memory: crate::sys::reserve_memory(),
         functions: HashMap::new(),
-        imports: Vec::new(),
+        imports: Imports::default(),
         host: Box::new(crate::host::State::new(".")),
         trace: false,
         trace_filter: None,
@@ -76,11 +76,60 @@ pub fn test_cpu() -> Cpu {
 /// How many calls of each watched export to log.
 const WATCH_LIMIT: u32 = 3;
 
+/// EFLAGS' alignment check and ID bits: a program sees whether it can change
+/// them to tell a 386 from a 486 and to find CPUID, so they're kept as
+/// written. Dungeon Keeper 2 found no CPUID without the ID bit, so no time
+/// stamp counter, and measured the processor as 0 MHz (its lowest details,
+/// 400x300). One value for the process: no game uses them for anything else.
+const AC_FLAG: u32 = 0x4_0000;
+const ID_FLAG: u32 = 0x20_0000;
+static SYSTEM_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The time stamp counter's rate. Dungeon Keeper 2 sets its details by the
+/// speed it measures with it, highest from 340 MHz.
+const TSC_MHZ: u64 = 500;
+static TSC_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 /// One imported function. Functions the runtime lacks stop with their name.
 #[derive(Clone)]
 pub struct Host {
     pub name: String,
     pub function: Option<GuestFn>,
+}
+
+/// The runtime's functions the game can call, by `address - IMPORT_BASE`:
+/// its imports, then thunks made later for COM tables and GetProcAddress.
+/// One table for all the game's threads (host/threads.rs): a thunk one
+/// thread makes, another may call. Each copy is a handle to the same table.
+#[derive(Clone, Default)]
+pub struct Imports(std::sync::Arc<std::sync::RwLock<Vec<Host>>>);
+
+impl Imports {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<Host>> {
+        self.0.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+    /// Adds a function and returns its index.
+    pub fn push(&self, host: Host) -> usize {
+        let mut table = self.0.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.push(host);
+        table.len() - 1
+    }
+    pub fn len(&self) -> usize {
+        self.read().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.read().is_empty()
+    }
+    pub fn function(&self, index: usize) -> Option<GuestFn> {
+        self.read().get(index).and_then(|host| host.function)
+    }
+    pub fn name(&self, index: usize) -> String {
+        self.read().get(index).map_or_else(|| format!("import {index}"), |host| host.name.clone())
+    }
+    /// The names of imports the runtime has no function for.
+    pub fn missing(&self) -> Vec<String> {
+        self.read().iter().filter(|host| host.function.is_none()).map(|host| host.name.clone()).collect()
+    }
 }
 
 macro_rules! arithmetic {
@@ -313,6 +362,9 @@ impl Cpu {
         if crate::host::timers::DUE.load(std::sync::atomic::Ordering::Relaxed) {
             crate::host::timers::run(self);
         }
+        if crate::host::threads::SLICE.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::host::threads::slice_over();
+        }
     }
 
     pub fn hit(&mut self, address: u32) {
@@ -328,14 +380,22 @@ impl Cpu {
     /// Calls any guest address. The caller has pushed the return address.
     pub fn call(&mut self, address: u32) {
         if address >= IMPORT_BASE {
-            let host = &self.imports[(address - IMPORT_BASE) as usize];
-            if self.trace && self.trace_filter.as_ref().is_none_or(|filter| host.name.contains(filter.as_str())) {
-                let arguments = [self.r32(self.esp + 4), self.r32(self.esp + 8), self.r32(self.esp + 12)];
-                println!("{} {arguments:x?} from {:#x}", host.name, self.r32(self.esp));
+            let index = (address - IMPORT_BASE) as usize;
+            crate::sys::note_call(self.r32(self.esp));
+            crate::sys::note_stack(self.esp);
+            if self.trace {
+                let name = self.imports.name(index);
+                if self.trace_filter.as_ref().is_none_or(|filter| name.contains(filter.as_str())) {
+                    let arguments = [self.r32(self.esp + 4), self.r32(self.esp + 8), self.r32(self.esp + 12)];
+                    let thread = crate::host::threads::current();
+                    let on = if thread == 1 { String::new() } else { format!(" on thread {thread}") };
+                    println!("{name} {arguments:x?} from {:#x}{on}", self.r32(self.esp));
+                }
             }
-            match host.function {
+            // The table isn't held while the function runs: it may add to it.
+            match self.imports.function(index) {
                 Some(function) => function(self),
-                None => panic!("the runtime doesn't have {} yet", host.name),
+                None => panic!("the runtime doesn't have {} yet", self.imports.name(index)),
             }
             return;
         }
@@ -484,6 +544,7 @@ impl Cpu {
     pub fn flags(&self) -> u32 {
         (self.cf as u32) | 2 | ((self.pf() as u32) << 2) | ((self.zf as u32) << 6) | ((self.sf as u32) << 7)
             | ((self.df as u32) << 10) | ((self.of as u32) << 11) | 0x200
+            | SYSTEM_FLAGS.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub fn set_flags(&mut self, value: u32) {
         self.cf = value & 1 != 0;
@@ -492,6 +553,14 @@ impl Cpu {
         self.sf = value & 0x80 != 0;
         self.df = value & 0x400 != 0;
         self.of = value & 0x800 != 0;
+        SYSTEM_FLAGS.store(value & (AC_FLAG | ID_FLAG), std::sync::atomic::Ordering::Relaxed);
+    }
+    /// RDTSC: a time stamp counter at a steady `TSC_MHZ`, from the host's
+    /// clock, the same for every thread.
+    pub fn rdtsc(&mut self) {
+        let cycles = (TSC_START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64).saturating_mul(TSC_MHZ) / 1000;
+        self.eax = cycles as u32;
+        self.edx = (cycles >> 32) as u32;
     }
     pub fn pushad(&mut self) {
         let esp = self.esp;
@@ -732,6 +801,48 @@ impl Cpu {
         ((self.c0 as u16) << 8) | ((self.c1 as u16) << 9) | ((self.c2 as u16) << 10) | ((self.top as u16) << 11)
             | ((self.c3 as u16) << 14)
     }
+    /// The status word's condition codes and top, as `fldenv` and `frstor` read them.
+    fn set_fstatus(&mut self, word: u16) {
+        self.c0 = word & 0x100 != 0;
+        self.c1 = word & 0x200 != 0;
+        self.c2 = word & 0x400 != 0;
+        self.c3 = word & 0x4000 != 0;
+        self.top = ((word >> 11) & 7) as usize;
+    }
+    /// FNSTENV in the 32-bit layout: control, status and tag words at 0, 4
+    /// and 8, then the last instruction and operand pointers (left 0). Every
+    /// register is tagged valid, since empty registers aren't tracked.
+    pub fn fnstenv(&mut self, at: u32) {
+        self.fill(at, 28, 0);
+        self.w16(at, self.fpu_control);
+        self.w16(at + 4, self.fstatus());
+        self.w16(at + 8, 0);
+    }
+    pub fn fldenv(&mut self, at: u32) {
+        self.fpu_control = self.r16(at);
+        let status = self.r16(at + 4);
+        self.set_fstatus(status);
+    }
+    /// FNSAVE: the environment, then ST(0) to ST(7) at 10 bytes each, 108
+    /// bytes in all; then the unit is reset, as FNINIT does. Dungeon Keeper 2
+    /// uses it around its MMX code.
+    pub fn fnsave(&mut self, at: u32) {
+        self.fnstenv(at);
+        for index in 0..8 {
+            let value = self.st(index);
+            self.wf80(at + 28 + index as u32 * 10, value);
+        }
+        self.top = 0;
+        self.fpu_control = 0x37f;
+        (self.c0, self.c1, self.c2, self.c3) = (false, false, false, false);
+    }
+    pub fn frstor(&mut self, at: u32) {
+        self.fldenv(at);
+        for index in 0..8 {
+            let value = self.rf80(at + 28 + index as u32 * 10);
+            self.set_st(index, value);
+        }
+    }
     pub fn fprem(&mut self) {
         let (a, b) = (self.st(0), self.st(1));
         self.set_st(0, a % b);
@@ -748,5 +859,45 @@ impl Cpu {
         } else {
             (0x543, 0, 0x1bf, 0)
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_id_flag_can_be_changed_so_cpuid_is_found_and_the_counter_runs() {
+        let mut cpu = test_cpu();
+        let before = cpu.flags();
+        cpu.set_flags(before ^ ID_FLAG);
+        assert_ne!(cpu.flags() & ID_FLAG, before & ID_FLAG);
+        cpu.set_flags(before);
+        assert_eq!(cpu.flags() & ID_FLAG, before & ID_FLAG);
+        cpu.rdtsc();
+        let first = (cpu.edx as u64) << 32 | cpu.eax as u64;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        cpu.rdtsc();
+        let second = (cpu.edx as u64) << 32 | cpu.eax as u64;
+        assert!(second - first >= 2 * TSC_MHZ * 1000 - 1);
+    }
+
+    #[test]
+    fn fnsave_resets_and_frstor_brings_the_stack_back() {
+        let mut cpu = test_cpu();
+        let area = cpu.allocate(108);
+        cpu.fpush(1.5);
+        cpu.fpush(-2.25);
+        cpu.fpu_control = 0x27f;
+        cpu.c3 = true;
+        cpu.fnsave(area);
+        assert_eq!(cpu.r16(area), 0x27f);
+        assert_eq!(cpu.rf80(area + 28), -2.25);
+        assert_eq!(cpu.rf80(area + 38), 1.5);
+        assert_eq!((cpu.top, cpu.fpu_control, cpu.c3), (0, 0x37f, false));
+        cpu.fpush(99.0);
+        cpu.frstor(area);
+        assert_eq!((cpu.st(0), cpu.st(1)), (-2.25, 1.5));
+        assert_eq!((cpu.top, cpu.fpu_control, cpu.c3), (6, 0x27f, true));
     }
 }

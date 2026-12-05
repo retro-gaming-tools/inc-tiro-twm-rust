@@ -76,11 +76,11 @@ impl Glide {
         let gpu = cpu.host.video.as_ref().and_then(|video| video.gl()).and_then(|gl| match Gpu::new(gl, scale) {
             Ok(gpu) => Some(gpu),
             Err(problem) => {
-                eprintln!("Glide is drawn by the processor: {problem}");
+                crate::runlog::say(&format!("Glide is drawn by the processor: {problem}"));
                 None
             }
         });
-        println!("Glide at {width}x{height}, drawn by the {}", if gpu.is_some() { "graphics card" } else { "processor" });
+        crate::runlog::say(&format!("Glide at {width}x{height}, drawn by the {}", if gpu.is_some() { "graphics card" } else { "processor" }));
         let pixels = if gpu.is_some() { 0 } else { width * height };
         Glide {
             scale,

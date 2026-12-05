@@ -2,6 +2,26 @@
 
 Newest first. Each version has a tag `v<version>`, and `./changes.sh <old> <new>` shows the full diff between two of them, such as `./changes.sh 0.4-beta 0.5-beta`.
 
+## 0.7-beta (2026-12-05)
+
+- Crackling in the sound is fixed: a little less sound was made than the sound card played, and the gaps that left could be heard.
+- **F7** turns VSync off and on while you play, with a short note saying which, and the choice is kept for the next start. It's on by default, as before. `--vsync=off` or `--vsync=on` on the command line works too.
+- A new launcher row, *Hotkeys...*, moves the port's own keys (fullscreen, frame counter, frame rate, VSync) to other keys or controller buttons, or turns them off.
+- A new launcher row, *Skip launcher next time*, starts the game straight away from then on. `--launcher` on the command line, or Shift held during the start, brings the launcher back.
+- A game folder that can't be written to, such as on a CD or DVD, is copied once and played from the copy, and a disc drive can be chosen like a disc image. This hasn't been tried with a real drive yet.
+- Disc images and read-only folders are unpacked or copied into `incubation-rust-game` instead of `game`, so that several ports can share a folder. A `game` folder that already holds the files keeps being used.
+- The launcher remembers a chosen disc image or read-only disc, where it used to switch to the folder it unpacked or copied it into. If the image or disc is gone later, the game runs from that copy.
+- The settings and the log are named after the program: `incubation-rust.settings.ini` and `incubation-rust.log` (the run before's: `incubation-rust-previous.log`). An earlier `settings.ini` is still read until the new file exists.
+- On Linux, a new row *Files kept* under *Advanced settings* chooses where the settings, the log and unpacked discs go: beside the program, as before, or in the XDG folders under your home.
+- The launcher shows error messages in full, on a page of their own, where it used to cut them to one line, with a button that copies the message to the clipboard. *Start game* shows the message again.
+- A long line about the game folder is shown whole in the launcher instead of losing its beginning.
+- The launcher's row *3D drawn by* is gone: the graphics card draws the Glide renderer's 3D wherever it has OpenGL 3.3, and an earlier choice of *CPU* no longer counts. Without OpenGL 3.3 the CPU still draws by itself, and `incubation-rust.log` says which of the two draws.
+- Where the graphics card draws, the Glide renderer's textures are filtered 16x anisotropically.
+- Starting in fullscreen no longer shows the game for about a second as a window off to one side first, and the opening logo is in the middle of the screen.
+- The middle and side mouse buttons and the wheel are passed on to the game, which itself uses little of them: a middle click counts on the password screen.
+- `incubation-rust.log` lists the size and SHA-256 of each game file the port checks.
+- The README starts with what the port adds over the original, and lists the controller layout and the full SHA-256 values.
+
 ## 0.61-beta (2026-11-22)
 
 - A folder that holds only a disc image can be chosen as the game.

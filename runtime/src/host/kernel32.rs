@@ -422,26 +422,10 @@ pub fn find(name: &str) -> Option<GuestFn> {
         "GlobalAlloc" 2 |cpu| { let size = cpu.arg(1); let block = cpu.allocate(size); cpu.fill(block, size, 0); block }
         "GlobalFree" 1 |cpu| { let block = cpu.arg(0); cpu.release(block); 0 }
 
-        "TlsAlloc" 0 |cpu| { cpu.host.tls.push(0); cpu.host.tls.len() as u32 - 1 }
-        "TlsFree" 1 |_cpu| { 1 }
-        "TlsGetValue" 1 |cpu| { cpu.host.last_error = 0; cpu.host.tls[cpu.arg(0) as usize] }
-        "TlsSetValue" 2 |cpu| { let (index, value) = (cpu.arg(0) as usize, cpu.arg(1)); cpu.host.tls[index] = value; 1 }
-
-        "InitializeCriticalSection" 1 |_cpu| { 0 }
-        "DeleteCriticalSection" 1 |_cpu| { 0 }
-        "EnterCriticalSection" 1 |_cpu| { 0 }
-        "LeaveCriticalSection" 1 |_cpu| { 0 }
-        "CreateMutexA" 3 |cpu| { cpu.host.last_error = 0; cpu.host.handle() }
-        "ReleaseMutex" 1 |_cpu| { 1 }
-        "CreateEventA" 4 |cpu| { cpu.host.handle() }
-        "SetEvent" 1 |_cpu| { 1 }
-        "WaitForSingleObject" 2 |_cpu| { 0 }
+        // Threads, TLS, events, mutexes, critical sections and waits: threads.rs.
         "GetCurrentProcess" 0 |_cpu| { 0xffff_ffff }
-        "GetCurrentThread" 0 |_cpu| { 0xffff_fffe }
         "GetCurrentProcessId" 0 |_cpu| { 1 }
-        "GetCurrentThreadId" 0 |_cpu| { 1 }
         "SetPriorityClass" 2 |_cpu| { 1 }
-        "SetThreadPriority" 2 |_cpu| { 1 }
         "SetErrorMode" 1 |_cpu| { 0 }
         "SetConsoleCtrlHandler" 2 |_cpu| { 1 }
         "SetUnhandledExceptionFilter" 1 |_cpu| { 0 }
@@ -452,7 +436,6 @@ pub fn find(name: &str) -> Option<GuestFn> {
         "IsBadReadPtr" 2 |_cpu| { 0 }
         "IsBadWritePtr" 2 |_cpu| { 0 }
         "IsBadCodePtr" 1 |_cpu| { 0 }
-        "Sleep" 1 |cpu| { super::sleep(cpu, std::time::Duration::from_millis(cpu.arg(0) as u64)); 0 }
         "Beep" 2 |_cpu| { 1 }
         "ExitProcess" 1 |cpu| { println!("the game exited with code {}", cpu.arg(0)); std::process::exit(cpu.arg(0) as i32) }
         "TerminateProcess" 2 |cpu| { println!("the game ended itself with code {}", cpu.arg(1)); std::process::exit(cpu.arg(1) as i32) }

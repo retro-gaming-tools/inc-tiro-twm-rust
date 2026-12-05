@@ -29,6 +29,21 @@ impl Registry {
     pub fn load(folder: &Path, defaults: &[(&str, &str)]) -> Registry {
         let mut registry = Registry { file: folder.join(FILE), ..Registry::default() };
         for (name, text) in defaults {
+            // `hex:` and hex digits is a binary value, as games keep their
+            // option blocks; `dword:` and a decimal number is a REG_DWORD, as
+            // Dungeon Keeper 2 keeps its screen size; anything else is text.
+            if let Some(number) = text.strip_prefix("dword:") {
+                const DWORD: u32 = 4;
+                let value: u32 = number.trim().parse().unwrap_or(0);
+                registry.values.insert(name.to_lowercase(), (DWORD, value.to_le_bytes().to_vec()));
+                continue;
+            }
+            if let Some(hex) = text.strip_prefix("hex:") {
+                const BINARY: u32 = 3;
+                let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()).collect();
+                registry.values.insert(name.to_lowercase(), (BINARY, bytes));
+                continue;
+            }
             let mut bytes = text.as_bytes().to_vec();
             bytes.push(0);
             registry.values.insert(name.to_lowercase(), (TEXT, bytes));
@@ -62,6 +77,25 @@ impl Registry {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_take_dword_hex_and_text() {
+        let folder = std::env::temp_dir().join("recomp-registry-test-no-file");
+        let registry = Registry::load(&folder, &[
+            ("Software\\Game\\Video\\Screen Width", "dword:1024"),
+            ("Software\\Game\\Block", "hex:01ff"),
+            ("Software\\Game\\Version", "1.0"),
+        ]);
+        assert_eq!(registry.values["software\\game\\video\\screen width"], (4, vec![0x00, 0x04, 0, 0]));
+        assert_eq!(registry.values["software\\game\\block"], (3, vec![0x01, 0xff]));
+        assert_eq!(registry.values["software\\game\\version"], (1, b"1.0\0".to_vec()));
+        assert!(registry.exists("software\\game\\video"));
+    }
+}
+
 /// The path of a key under an open key or a root such as HKEY_LOCAL_MACHINE.
 fn key_path(cpu: &Cpu, parent: u32, sub: u32) -> String {
     let sub = cpu.string(sub).trim_matches('\\').to_lowercase();
@@ -88,6 +122,13 @@ pub fn find(name: &str) -> Option<GuestFn> {
     table! { name;
         "RegOpenKeyExA" 5 |cpu| {
             let (path, out) = (key_path(cpu, cpu.arg(0), cpu.arg(1)), cpu.arg(4));
+            if !cpu.host.registry.exists(&path) {
+                return ERROR_FILE_NOT_FOUND;
+            }
+            open(cpu, path, out)
+        }
+        "RegOpenKeyA" 3 |cpu| {
+            let (path, out) = (key_path(cpu, cpu.arg(0), cpu.arg(1)), cpu.arg(2));
             if !cpu.host.registry.exists(&path) {
                 return ERROR_FILE_NOT_FOUND;
             }

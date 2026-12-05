@@ -69,3 +69,7 @@ mod chunk_032;
 pub use chunk_032::*;
 mod chunk_033;
 pub use chunk_033::*;
+mod chunk_034;
+pub use chunk_034::*;
+mod chunk_035;
+pub use chunk_035::*;

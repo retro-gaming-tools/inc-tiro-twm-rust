@@ -27,6 +27,16 @@ const WM_LBUTTONDOWN: u32 = 0x201;
 const WM_LBUTTONUP: u32 = 0x202;
 const WM_RBUTTONDOWN: u32 = 0x204;
 const WM_RBUTTONUP: u32 = 0x205;
+const WM_MBUTTONDOWN: u32 = 0x207;
+const WM_MBUTTONUP: u32 = 0x208;
+const WM_MOUSEWHEEL: u32 = 0x20a;
+const WM_XBUTTONDOWN: u32 = 0x20b;
+const WM_XBUTTONUP: u32 = 0x20c;
+/// The mouse as reported: x, y and the wheel, and the left, right and middle
+/// buttons. A DIMOUSESTATE holds a fourth button, the first side one, which
+/// reads as held too.
+const MOUSE_AXES: u32 = 3;
+const MOUSE_BUTTONS: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Device {
@@ -45,6 +55,8 @@ pub struct Input {
     releases: Vec<(usize, Instant)>,
     /// Where the pointer was when the mouse was last read.
     seen: Option<(u32, u32)>,
+    /// How far the wheel turned since the mouse was last read.
+    wheel: i32,
 }
 
 impl Default for Input {
@@ -57,6 +69,7 @@ impl Default for Input {
             pressed_at: HashMap::new(),
             releases: Vec::new(),
             seen: None,
+            wheel: 0,
         }
     }
 }
@@ -160,6 +173,10 @@ impl Input {
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP => self.set(FIRST_BUTTON, message == WM_LBUTTONDOWN),
             WM_RBUTTONDOWN | WM_RBUTTONUP => self.set(FIRST_BUTTON + 1, message == WM_RBUTTONDOWN),
+            WM_MBUTTONDOWN | WM_MBUTTONUP => self.set(FIRST_BUTTON + 2, message == WM_MBUTTONDOWN),
+            // A DIMOUSESTATE has no room for the second side button.
+            WM_XBUTTONDOWN | WM_XBUTTONUP if wparam >> 16 == 1 => self.set(FIRST_BUTTON + 3, message == WM_XBUTTONDOWN),
+            WM_MOUSEWHEEL => self.wheel += (wparam >> 16) as u16 as i16 as i32,
             _ => {}
         }
     }
@@ -212,8 +229,8 @@ fn capabilities(cpu: &mut Cpu) -> u32 {
     cpu.fill(at + 4, size.saturating_sub(4), 0);
     cpu.w32(at + 4, ATTACHED);
     cpu.w32(at + 8, if mouse { TYPE_MOUSE } else { TYPE_KEYBOARD });
-    cpu.w32(at + 12, if mouse { 2 } else { 0 });
-    cpu.w32(at + 16, if mouse { 2 } else { KEYS as u32 });
+    cpu.w32(at + 12, if mouse { MOUSE_AXES } else { 0 });
+    cpu.w32(at + 16, if mouse { MOUSE_BUTTONS } else { KEYS as u32 });
     DI_OK
 }
 
@@ -236,6 +253,8 @@ fn device_state(cpu: &mut Cpu) -> u32 {
     cpu.w32(at, pointer.0.wrapping_sub(seen.0));
     cpu.w32(at + 4, pointer.1.wrapping_sub(seen.1));
     if size >= MOUSE_STATE {
+        let wheel = std::mem::take(&mut cpu.host.input.wheel);
+        cpu.w32(at + 8, wheel as u32);
         cpu.bytes_mut(at + 12, BUTTONS as u32).copy_from_slice(&buttons[FIRST_BUTTON..]);
     }
     DI_OK
@@ -271,5 +290,22 @@ pub fn find(name: &str) -> Option<GuestFn> {
             cpu.w32(out, at);
             DI_OK
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_messages_reach_the_buttons_and_the_wheel() {
+        let mut input = Input::default();
+        input.note(WM_MBUTTONDOWN, 0x10);
+        input.note(WM_XBUTTONDOWN, 1 << 16 | 0x20);
+        input.note(WM_XBUTTONDOWN, 2 << 16 | 0x40);
+        assert_eq!(input.held[FIRST_BUTTON..], [0, 0, PRESSED, PRESSED]);
+        input.note(WM_MOUSEWHEEL, 240 << 16);
+        input.note(WM_MOUSEWHEEL, 0xff88 << 16);
+        assert_eq!(input.wheel, 120);
     }
 }

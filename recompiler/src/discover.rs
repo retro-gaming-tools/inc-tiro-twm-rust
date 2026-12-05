@@ -47,7 +47,10 @@ fn plausible_code(image: &Image, mut address: u32) -> bool {
 fn pointers_in_data(image: &Image) -> Vec<u32> {
     let mut found = Vec::new();
     for section in image.sections.iter().filter(|s| !s.executable) {
-        for address in (section.start & !3..section.end.saturating_sub(3)).step_by(4) {
+        // At every byte, not every fourth (from Z's copy): packed records put
+        // a code pointer at any offset. Dungeon Keeper 2's menu tables hold
+        // their callbacks at 2-byte offsets.
+        for address in section.start..section.end.saturating_sub(3) {
             if let Some(value) = image.u32_at(address) {
                 if image.is_code(value) {
                     found.push(value);
@@ -60,9 +63,19 @@ fn pointers_in_data(image: &Image) -> Vec<u32> {
 
 /// Reads a table behind `jmp [index*4+table]`, which the compiler lays out as
 /// consecutive pointers. It ends at the first value that isn't code.
+///
+/// An index that never is 0 lets the compiler put the table's base before its
+/// first pointer, inside the code in front of it, as MSVC's `memcpy` does with
+/// `jmp [eax*4+table]` for eax from 1 to 3. So a few leading values that aren't
+/// code are skipped. (From Z's copy; Dungeon Keeper 2's `memmove` needs it.)
 fn read_jump_table(image: &Image, table: u32) -> Vec<u32> {
     let mut targets = Vec::new();
     let mut at = table;
+    for _ in 0..3 {
+        if image.u32_at(at).is_some_and(|value| !image.is_code(value)) {
+            at += 4;
+        }
+    }
     while let Some(value) = image.u32_at(at) {
         if !image.is_code(value) || targets.len() >= 1024 {
             break;

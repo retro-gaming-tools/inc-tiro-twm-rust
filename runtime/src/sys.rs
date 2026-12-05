@@ -102,3 +102,23 @@ mod os {
 }
 
 pub use os::{open_sdl, reserve_memory, symbol};
+
+/// Where the game last called the runtime from, and its stack pointer then:
+/// the thread watchdog (host/threads.rs) reports them for a thread that
+/// keeps the turn, as a rough call stack.
+static LAST_CALLER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static LAST_STACK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[inline(always)]
+pub fn note_call(caller: u32) {
+    LAST_CALLER.store(caller, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub fn note_stack(esp: u32) {
+    LAST_STACK.store(esp, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn last_caller() -> u32 {
+    LAST_CALLER.load(std::sync::atomic::Ordering::Relaxed)
+}

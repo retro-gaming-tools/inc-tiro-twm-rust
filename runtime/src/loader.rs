@@ -33,6 +33,20 @@ pub(crate) fn version_in(game: &Game) -> Option<&'static str> {
     Some(game.modules.first()?.name).filter(|name| !name.is_empty())
 }
 
+/// Writes a checked file's hash to `recomp.log`, so a player's log says which
+/// version they have even when it isn't a supported one. Once per file and
+/// contents, since the launcher checks again whenever the folder changes.
+fn log_hash(module: &Module, place: &str, size: usize, found: &str) {
+    static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let key = format!("{place} {found}");
+    let mut logged = LOGGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !logged.contains(&key) {
+        let verdict = if found == module.sha256 { "supported" } else { "different version" };
+        crate::runlog::line(&format!("checked {} ({place}): {size} bytes, sha256 {found}, {verdict}", module.file));
+        logged.push(key);
+    }
+}
+
 /// Where the game's files sit on a disc: the folder holding the program, with
 /// the program's own folders in its name taken off, such as `GAME/` for a disc
 /// with `GAME/PROGRAM.EXE`, or "" for the disc's top.
@@ -65,6 +79,7 @@ pub(crate) fn check_image(game: &Game, image: &std::path::Path) -> Result<String
         let entry = files.iter().find(|entry| entry.path.eq_ignore_ascii_case(&place)).ok_or_else(|| format!("Not on the disc: {}", module.file))?;
         let data = disc.read(entry).map_err(|_| "The disc image is damaged".to_string())?;
         let found: String = Sha256::digest(&data).iter().map(|byte| format!("{byte:02x}")).collect();
+        log_hash(module, &format!("{} : {place}", image.display()), data.len(), &found);
         if found != module.sha256 {
             return Err("This disc is a different version".to_string());
         }
@@ -72,27 +87,138 @@ pub(crate) fn check_image(game: &Game, image: &std::path::Path) -> Result<String
     Ok(root)
 }
 
-/// Where a disc image is unpacked: a folder named `game` beside the program,
-/// which is also where a start without any path looks first.
-pub(crate) fn unpack_target() -> std::path::PathBuf {
-    host::launcher::program_folder().unwrap_or_default().join("game")
+/// The game folder's name that every port knows: where earlier builds unpacked discs,
+/// and where a player may put the game's files by hand.
+const PLAIN_FOLDER: &str = "game";
+
+/// The folder a port unpacks or copies a disc into, `<program>-game`, so that ports whose
+/// programs are in one folder each keep their own.
+pub(crate) fn own_folder_name() -> String {
+    format!("{}-game", host::launcher::program_name())
 }
 
-/// Unpacks a disc image that `check_image` passed into `game` beside the program,
-/// unless that already holds the right files, and gives the game's folder in it.
-/// `progress` gets the bytes written so far and the total.
+/// Where a disc's files go under `base`, and whether they're there already: the port's own
+/// folder, or a `game` that `holds` them, which stays in use, with its saves.
+fn game_copy(base: &std::path::Path, holds: impl Fn(&std::path::Path) -> bool) -> (std::path::PathBuf, bool) {
+    let own = base.join(own_folder_name());
+    match [own.clone(), base.join(PLAIN_FOLDER)].into_iter().find(|folder| holds(folder)) {
+        Some(copy) => (copy, true),
+        None => (own, false),
+    }
+}
+
+/// Unpacks a disc image that `check_image` passed into `<program>-game` beside the program
+/// (or in the XDG data folder, when the player chose it), unless that's done, and gives the
+/// game's folder in it. `progress` gets the bytes written so far and the total.
 pub(crate) fn unpack_image(game: &Game, image: &std::path::Path, progress: &mut dyn FnMut(u64, u64)) -> Result<String, String> {
     let root = check_image(game, image)?;
-    let target = unpack_target();
-    let folder = target.join(root.trim_end_matches('/')).display().to_string();
-    if check_files(game, &folder).is_ok() {
-        return Ok(folder);
+    let inside = |target: &std::path::Path| target.join(root.trim_end_matches('/')).display().to_string();
+    let base = host::launcher::files_folder().unwrap_or_default();
+    let (target, done) = game_copy(&base, |folder| check_files(game, &inside(folder)).is_ok());
+    if !done {
+        if target.exists() {
+            return Err(format!("{} is in the way: it holds other files. Move or delete it.", target.display()));
+        }
+        host::disc::unpack(image, &target, progress)?;
+    }
+    Ok(inside(&target))
+}
+
+/// The drive behind a read-only folder that is a mounted CD or DVD, read like a disc image.
+pub(crate) fn disc_drive(folder: &std::path::Path) -> Option<std::path::PathBuf> {
+    (folder.is_dir() && !host::disc::is_writable(folder)).then(|| host::disc::drive_of(folder)).flatten()
+}
+
+/// A game folder that can't be written to, such as a mounted CD or DVD, is copied into
+/// `<program>-game` beside the program, since the game writes its saves and settings beside
+/// its files. Gives the folder to use: the copy, or `folder` itself when it's writable.
+pub(crate) fn copy_read_only(game: &Game, folder: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<String, String> {
+    let path = std::path::Path::new(folder);
+    if !path.is_dir() || host::disc::is_writable(path) {
+        return Ok(folder.to_string());
+    }
+    let base = host::launcher::files_folder().unwrap_or_default();
+    let (target, done) = game_copy(&base, |copy| check_files(game, &copy.display().to_string()).is_ok());
+    let copy = target.display().to_string();
+    if done {
+        return Ok(copy);
     }
     if target.exists() {
-        return Err(format!("{} is in the way: it holds other files. Move or delete it.", target.display()));
+        return Err(format!("{folder} can't be written to, and {copy} is in the way of a copy: it holds other files. Move or delete it."));
     }
-    host::disc::unpack(image, &target, progress)?;
-    Ok(folder)
+    host::disc::copy_folder(path, &target, progress)?;
+    Ok(copy)
+}
+
+/// How far down a disc's copy is searched for the game, since a disc can hold it in a folder.
+const COPY_DEPTH: usize = 2;
+
+/// The copy this port made of a disc, found without reading the disc: where it unpacks or
+/// copies to, and the folders in there.
+fn kept_copy(game: &Game) -> Option<String> {
+    let base = host::launcher::files_folder().unwrap_or_default();
+    [own_folder_name(), PLAIN_FOLDER.to_string()].iter().find_map(|name| game_inside(game, &base.join(name), COPY_DEPTH))
+}
+
+fn game_inside(game: &Game, folder: &std::path::Path, deeper: usize) -> Option<String> {
+    let text = folder.display().to_string();
+    if find_file(&text, game.modules.first()?.file).is_some() && check_files(game, &text).is_ok() {
+        return Some(text);
+    }
+    if deeper == 0 {
+        return None;
+    }
+    let mut inside: Vec<_> = std::fs::read_dir(folder).ok()?.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
+    inside.sort();
+    inside.iter().find_map(|folder| game_inside(game, folder, deeper - 1))
+}
+
+/// Whether what was chosen can't be read any more: a deleted or moved image or folder, or a
+/// drive with no disc in it.
+fn gone(chosen: &str) -> bool {
+    let path = std::path::Path::new(chosen);
+    if host::disc::is_drive(path) {
+        host::disc::Disc::open(path).is_err()
+    } else {
+        !chosen.is_empty() && !path.exists()
+    }
+}
+
+/// Whether the game can't run from the chosen place itself: a disc image, a folder that can't
+/// be written to, or a place that's gone.
+fn runs_from_a_copy(chosen: &str) -> bool {
+    let path = std::path::Path::new(chosen);
+    gone(chosen) || host::disc::is_image(path) || (path.is_dir() && !host::disc::is_writable(path))
+}
+
+/// The copy that runs for a choice that's gone, such as a disc taken out again.
+pub(crate) fn stand_in(game: &Game, chosen: &str) -> Option<String> {
+    gone(chosen).then(|| kept_copy(game)).flatten()
+}
+
+/// The folder holding the files the game would run from, without writing anything or reading
+/// a disc: a disc's copy once it's made, else the chosen place.
+pub(crate) fn files_of(game: &Game, chosen: &str) -> String {
+    runs_from_a_copy(chosen).then(|| kept_copy(game)).flatten().unwrap_or_else(|| chosen.to_string())
+}
+
+/// Whether nothing is left to unpack or copy before the game starts from `chosen`.
+pub(crate) fn prepared(game: &Game, chosen: &str) -> bool {
+    !runs_from_a_copy(chosen) || kept_copy(game).is_some()
+}
+
+/// The folder the game runs in for what the player chose, unpacking a disc image or copying a
+/// read-only folder first where that isn't done yet. The choice itself stays as it is.
+pub(crate) fn playable_folder(game: &Game, chosen: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<String, String> {
+    if let Some(copy) = stand_in(game, chosen) {
+        return Ok(copy);
+    }
+    let path = std::path::Path::new(chosen);
+    if host::disc::is_image(path) {
+        unpack_image(game, path, progress)
+    } else {
+        copy_read_only(game, chosen, progress)
+    }
 }
 
 pub struct Game {
@@ -131,13 +257,12 @@ pub struct Game {
 }
 
 /// A program with no console would otherwise end without a word, so a crash
-/// goes into `recomp.log` (and `recomp-crash.log` here, as before) and tells the player.
+/// goes into `<program>.log` and tells the player.
 fn report_crashes(title: &'static str) {
     std::panic::set_hook(Box::new(move |information| {
         let text = format!("{title} stopped with an error:\n\n{information}");
         let backtrace = std::backtrace::Backtrace::force_capture();
         crate::runlog::line(&format!("\n{text}\n\nbacktrace:\n{backtrace}"));
-        let _ = std::fs::write("recomp-crash.log", &text);
         let text = match crate::runlog::path() {
             Some(path) => format!("{text}\n\nPlease send this file with your report:\n{}", path.display()),
             None => text,
@@ -152,18 +277,23 @@ fn report_crashes(title: &'static str) {
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod folder_tests;
 
-/// Without a path, the game folder is `game` here or beside the program, or else
-/// this folder or the program's own, for a build copied in with the game's files.
+/// Without a path, the game folder is `<program>-game` or `game` here or beside the
+/// program, or else this folder or the program's own, for a build copied in with the game's
+/// files.
 pub(crate) fn default_folder(game: &Game) -> String {
     let program = std::env::current_exe().ok().and_then(|path| Some(path.parent()?.to_path_buf()));
-    let mut places = vec![std::path::PathBuf::from("game")];
-    places.extend(program.iter().map(|folder| folder.join("game")));
+    // With the XDG folders chosen, an unpacked disc is in the data folder.
+    let bases = [Some(std::path::PathBuf::new()), program.clone(), host::launcher::files_folder()];
+    let own = own_folder_name();
+    let mut places: Vec<std::path::PathBuf> = bases.into_iter().flatten().flat_map(|base| [base.join(&own), base.join(PLAIN_FOLDER)]).collect();
     places.push(std::path::PathBuf::from("."));
     places.extend(program);
     let first_file = game.modules[0].file;
     let found = places.iter().map(|place| place.to_string_lossy().to_string()).find(|place| find_file(place, first_file).is_some());
-    found.unwrap_or_else(|| "game".to_string())
+    found.unwrap_or(own)
 }
 
 /// Checks the files the code was recompiled from, before anything starts.
@@ -174,8 +304,9 @@ pub(crate) fn check_files(game: &Game, folder: &str) -> Result<(), String> {
         match find_file(folder, module.file) {
             None => missing.push(module.file),
             Some(path) => {
-                let file = std::fs::read(path).unwrap_or_default();
+                let file = std::fs::read(&path).unwrap_or_default();
                 let found: String = Sha256::digest(&file).iter().map(|byte| format!("{byte:02x}")).collect();
+                log_hash(module, &path.display().to_string(), file.len(), &found);
                 if found != module.sha256 {
                     different.push(module.file);
                 }
@@ -194,8 +325,10 @@ pub(crate) fn check_files(game: &Game, folder: &str) -> Result<(), String> {
         text.push_str(&format!("\nFrom a different version: {}\n", different.join(", ")));
     }
     text.push_str(&format!(
-        "\n{} needs {}.\n\nPut this program in the game's folder, or put the game's files in a folder named game beside it, or start it with the folder as its argument.",
-        game.title, game.needs
+        "\n{} needs {}.\n\nPut this program in the game's folder, or put the game's files in a folder named {} beside it, or start it with the folder as its argument.",
+        game.title,
+        game.needs,
+        own_folder_name()
     ));
     Err(text)
 }
@@ -241,8 +374,7 @@ fn resolve(image: &pe::Image, others: &[(String, pe::Image)], cpu: &mut Cpu, kno
             None => *known.entry(label.clone()).or_insert_with(|| {
                 let key = import.name.clone().unwrap_or_else(|| format!("#{}", import.ordinal));
                 let function = host::find(&import.dll, &key);
-                cpu.imports.push(Host { name: label.clone(), function });
-                IMPORT_BASE + cpu.imports.len() as u32 - 1
+                IMPORT_BASE + cpu.imports.push(Host { name: label.clone(), function }) as u32
             }),
         };
         cpu.w32(import.slot, address);
@@ -259,7 +391,7 @@ fn start(game: &'static Game, folder: String, switches: Vec<bool>, mods: Vec<usi
         st: [0.0; 8], top: 0, c0: false, c1: false, c2: false, c3: false, fpu_control: 0x27f,
         memory: crate::sys::reserve_memory(),
         functions: table.iter().copied().collect(),
-        imports: Vec::new(),
+        imports: crate::cpu::Imports::default(),
         host: Box::new(host::State::new(&folder)),
         trace: std::env::var_os("RECOMP_TRACE").is_some(),
         trace_filter: std::env::var("RECOMP_TRACE").ok().filter(|value| value != "1"),
@@ -306,8 +438,7 @@ fn start(game: &'static Game, folder: String, switches: Vec<bool>, mods: Vec<usi
 
     println!("{} modules loaded, {} functions, {} imports for the runtime", images.len(), table.len(), cpu.imports.len());
     if let Ok(path) = std::env::var("RECOMP_IMPORTS") {
-        let missing: Vec<&str> = cpu.imports.iter().filter(|host| host.function.is_none()).map(|host| host.name.as_str()).collect();
-        let _ = std::fs::write(path, missing.join("\n"));
+        let _ = std::fs::write(path, cpu.imports.missing().join("\n"));
     }
     cpu.host.title = game.title;
     cpu.host.command = command;
@@ -317,6 +448,7 @@ fn start(game: &'static Game, folder: String, switches: Vec<bool>, mods: Vec<usi
     cpu.host.registry = host::registry::Registry::load(&cpu.host.folder, game.registry);
     cpu.host.mod_choices = game.mods.iter().zip(mods).map(|(row, chosen)| (row.file, chosen)).collect();
     let entry = images[0].1.entry;
+    let order = start_order(&images);
     for (name, image) in images {
         cpu.host.modules.push(host::LoadedModule {
             name,
@@ -326,7 +458,7 @@ fn start(game: &'static Game, folder: String, switches: Vec<bool>, mods: Vec<usi
             started: !image.is_dll, // The program's entry point runs last, below.
         });
     }
-    for name in STARTED_FIRST {
+    for name in order.iter().map(String::as_str).chain(STARTED_FIRST.iter().copied()) {
         if let Some(index) = cpu.host.modules.iter().position(|module| module.name == *name) {
             cpu.start_module(index);
         }
@@ -336,14 +468,52 @@ fn start(game: &'static Game, folder: String, switches: Vec<bool>, mods: Vec<usi
     println!("the game's entry point returned");
 }
 
+/// The DLLs the program imports, directly or through another of the game's
+/// DLLs, in the order Windows starts them: each after the DLLs it imports.
+/// Dungeon Keeper 2's QMIXER.DLL has to start before the program, or its C
+/// runtime has no thread-local storage when its threads start.
+fn start_order(images: &[(String, pe::Image)]) -> Vec<String> {
+    fn visit(name: &str, images: &[(String, pe::Image)], order: &mut Vec<String>, seen: &mut Vec<String>) {
+        if seen.iter().any(|done| done == name) {
+            return;
+        }
+        seen.push(name.to_string());
+        let Some((_, image)) = images.iter().find(|(file, _)| file == name) else { return };
+        let mut needed: Vec<&str> = image.imports.iter().map(|import| import.dll.as_str()).collect();
+        needed.dedup();
+        for dll in needed {
+            visit(dll, images, order, seen);
+        }
+        if image.is_dll {
+            order.push(name.to_string());
+        }
+    }
+    let mut order = Vec::new();
+    let mut seen = Vec::new();
+    if let Some((program, _)) = images.first() {
+        visit(program, images, &mut order, &mut seen);
+    }
+    order
+}
+
 /// What the player chose, on the command line or in the launcher.
 pub struct Settings {
     pub folder: String,
     /// How many times 640x480 3D is drawn at, from 1 to 6.
     pub scale: u32,
     pub fullscreen: bool,
-    /// Whether Glide is drawn by the processor instead of the graphics card.
+    /// Whether each picture waits for the display's refresh, so none is torn.
+    pub vsync: bool,
+    /// Whether Glide is drawn by the processor, only as `--drawing=processor` asks: the
+    /// launcher has no choice of it and none is saved, so the graphics card draws wherever
+    /// it can.
     pub processor: bool,
+    /// Anisotropic filtering on the graphics card: 1 (off), 2, 4, 8 or 16.
+    pub anisotropy: u32,
+    /// Whether settings, `recomp.log` and unpacked discs go to the XDG folders (Linux).
+    pub xdg: bool,
+    /// Whether later starts go straight into the game, past the launcher.
+    pub skip_launcher: bool,
     /// One for each of the game's switches.
     pub switches: Vec<bool>,
     /// An index into the game's renderers.
@@ -369,7 +539,9 @@ pub type LauncherCheck = fn(&Choices) -> Option<[String; 2]>;
 /// The first warning any of the game's checks gives for these settings.
 pub fn check_choices(game: &Game, settings: &Settings) -> Option<[String; 2]> {
     let language = game.languages.get(settings.language).map_or("", |(_, label)| *label);
-    let choices = Choices { folder: std::path::Path::new(&settings.folder), language };
+    // For a disc, the checks read its copy, once there is one.
+    let folder = files_of(game, &settings.folder);
+    let choices = Choices { folder: std::path::Path::new(&folder), language };
     game.checks.iter().find_map(|check| check(&choices))
 }
 
@@ -412,9 +584,15 @@ fn command_with_choices(game: &Game, settings: &Settings) -> String {
 }
 
 pub const DEFAULT_SCALE: u32 = 3;
+pub const DEFAULT_ANISOTROPY: u32 = 16;
 
-/// Reads `[folder] [--scale=N] [--fullscreen] [--drawing=processor|card] [--renderer=NAME] [--language=NAME] [--mod-off=NAME]
-/// [--mod-on=NAME] [--mod=NAME:VALUE] [--play] [game switches]`. `--mod-off` picks a row's
+/// The nearest offered anisotropy at or below `wanted`: 1 (off), 2, 4, 8 or 16.
+pub fn anisotropy_step(wanted: u32) -> u32 {
+    [16, 8, 4, 2].into_iter().find(|&step| wanted >= step).unwrap_or(1)
+}
+
+/// Reads `[folder] [--scale=N] [--fullscreen] [--vsync=on|off] [--drawing=processor|card] [--renderer=NAME] [--language=NAME]
+/// [--mod-off=NAME] [--mod-on=NAME] [--mod=NAME:VALUE] [--play] [game switches]`. `--mod-off` picks a row's
 /// first value and `--mod-on` its second; `--mod=` takes a value's name or number.
 fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
     let has = |wanted: &str| arguments.iter().any(|argument| argument.eq_ignore_ascii_case(wanted));
@@ -424,7 +602,11 @@ fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
         folder: arguments.iter().find(|argument| !argument.starts_with("--")).cloned().unwrap_or_else(|| default_folder(game)),
         scale: scale.unwrap_or(DEFAULT_SCALE).clamp(1, 6),
         fullscreen: has("--fullscreen"),
+        vsync: !has("--vsync=off"),
         processor: has("--drawing=processor"),
+        anisotropy: arguments.iter().find_map(|argument| argument.strip_prefix("--anisotropy=")?.parse().ok()).map_or(DEFAULT_ANISOTROPY, anisotropy_step),
+        xdg: host::launcher::xdg_on(),
+        skip_launcher: false,
         switches: game.switches.iter().map(|(name, _, _)| has(name)).collect(),
         renderer: arguments.iter().find_map(|argument| find_choice(game.renderers, argument.strip_prefix("--renderer=")?)).unwrap_or(0),
         language: arguments.iter().find_map(|argument| find_choice(game.languages, argument.strip_prefix("--language=")?)).unwrap_or(0),
@@ -444,11 +626,14 @@ pub fn mod_from_arguments(row: &ModRow, arguments: &[String]) -> Option<usize> {
 
 /// Runs the game on a thread with a host stack deep enough for its calls.
 pub fn run(game: &'static Game) {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    host::launcher::choose_folders(game, &arguments);
     crate::runlog::start(game.title, game.version, || host::launcher::settings_folder(game));
     report_crashes(game.title);
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
     let mut settings = settings_from_arguments(game, &arguments);
     host::launcher::snapshot(game, &settings);
+    // The port's keys as the player set them, with or without the launcher.
+    host::launcher::load_hotkeys(game);
     if host::launcher::wanted(&arguments) {
         // The launcher guesses no folder: it shows the one saved last time, or none to choose.
         if !arguments.iter().any(|argument| !argument.starts_with("--")) {
@@ -457,10 +642,19 @@ pub fn run(game: &'static Game) {
         // A player starts in fullscreen unless they chose a window before
         // (the saved setting wins) or asked for one with `--window`.
         settings.fullscreen = !arguments.iter().any(|argument| argument == "--window");
-        match host::launcher::show(game, settings) {
-            host::launcher::Outcome::Start(chosen) => settings = chosen,
-            host::launcher::Outcome::Quit => std::process::exit(0),
-            host::launcher::Outcome::Unavailable(unchanged) => settings = unchanged,
+        if host::launcher::skipped(game, &arguments, &mut settings) {
+            // Straight into the game with the saved settings.
+        } else {
+            match host::launcher::show(game, settings) {
+                host::launcher::Outcome::Start(chosen) => settings = chosen,
+                host::launcher::Outcome::Quit => std::process::exit(0),
+                host::launcher::Outcome::Unavailable(unchanged) => settings = unchanged,
+            }
+        }
+        // A disc image that was deleted, or a disc taken out again: the copy made from it
+        // runs, and the saved choice stays.
+        if let Some(copy) = stand_in(game, &settings.folder) {
+            settings.folder = copy;
         }
     }
     // The graphics code reads these when the game opens its window.
@@ -468,12 +662,25 @@ pub fn run(game: &'static Game) {
     if settings.fullscreen {
         std::env::set_var("RECOMP_FULLSCREEN", "1");
     }
+    // Only ever set: the player's own RECOMP_NO_VSYNC wins, as it does for tests.
+    if !settings.vsync {
+        std::env::set_var("RECOMP_NO_VSYNC", "1");
+    }
+    if std::env::var_os("RECOMP_ANISOTROPY").is_none() {
+        std::env::set_var("RECOMP_ANISOTROPY", settings.anisotropy.to_string());
+    }
     // The player's own RECOMP_GLIDE wins, as it does for tests.
     if settings.processor && std::env::var_os("RECOMP_GLIDE").is_none() {
         std::env::set_var("RECOMP_GLIDE", "cpu");
     }
     let command: &'static str = Box::leak(command_with_choices(game, &settings).into_boxed_str());
     let Settings { mut folder, switches, mods, .. } = settings;
+    // A mounted CD or DVD stands for its drive, unless the game runs from it as it is.
+    if check_files(game, &folder).is_err() {
+        if let Some(drive) = disc_drive(std::path::Path::new(&folder)) {
+            folder = drive.display().to_string();
+        }
+    }
     // A folder that holds only a disc image stands for that image.
     if std::path::Path::new(&folder).is_dir() && check_files(game, &folder).is_err() {
         if let Some(image) = host::disc::image_in(std::path::Path::new(&folder)) {
@@ -486,6 +693,16 @@ pub fn run(game: &'static Game) {
             Ok(unpacked) => folder = unpacked,
             Err(problem) => {
                 host::video::show_error(game.title, &format!("{} can't use this disc image:\n{folder}\n\n{problem}.\n\n{} needs {}.", game.title, game.title, game.needs));
+                std::process::exit(1);
+            }
+        }
+    }
+    // A game on a disc, or anywhere else read-only, with no launcher to copy it.
+    if check_files(game, &folder).is_ok() {
+        match copy_read_only(game, &folder, &mut |_, _| {}) {
+            Ok(copied) => folder = copied,
+            Err(problem) => {
+                host::video::show_error(game.title, &problem);
                 std::process::exit(1);
             }
         }

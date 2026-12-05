@@ -496,6 +496,18 @@ fn translate(i: &Instruction, live: u32) -> Option<String> {
         M::Leave => "cpu.esp = cpu.ebp; cpu.ebp = cpu.pop();".to_string(),
         M::Nop | M::Fnop | M::Wait => String::new(),
         M::Bswap => write_to(i, 0, &format!("{}.swap_bytes()", read(i, 0, 4))),
+        // Bit scans: the index of the lowest (bsf) or highest (bsr) set bit.
+        // A zero source sets ZF and leaves the destination as it was, as
+        // Intel's processors do. (From Z's copy.)
+        M::Bsf | M::Bsr if size == 2 || size == 4 => {
+            let ty = if size == 2 { "u16" } else { "u32" };
+            let index = if i.mnemonic() == M::Bsf { "s.trailing_zeros()".to_string() } else { format!("{} - s.leading_zeros()", bits - 1) };
+            format!(
+                "let s = {} as {ty}; cpu.zf = s == 0; if s != 0 {{ {} }}",
+                read(i, 1, size),
+                write_to(i, 0, &format!("({index}) as {ty}"))
+            )
+        }
         M::Bt | M::Bts | M::Btr | M::Btc if i.op_kind(0) == OpKind::Register || i.op_kind(1) != OpKind::Register => {
             let (a, b) = (read(i, 0, size), read(i, 1, 1));
             let index = if i.op_kind(1) == OpKind::Register { format!("({} as u32 & {})", read(i, 1, size), bits - 1) } else { format!("({b} as u32 & {})", bits - 1) };
@@ -529,6 +541,7 @@ fn translate(i: &Instruction, live: u32) -> Option<String> {
         M::Stc => "cpu.cf = true;".to_string(),
         M::Cmc => "cpu.cf = !cpu.cf;".to_string(),
         M::Cpuid => "cpu.cpuid();".to_string(),
+        M::Rdtsc => "cpu.rdtsc();".to_string(),
         M::Movsb => format!("cpu.movs(1, {});", i.has_rep_prefix()),
         M::Movsw => format!("cpu.movs(2, {});", i.has_rep_prefix()),
         M::Movsd if i.op0_kind() != OpKind::Register => format!("cpu.movs(4, {});", i.has_rep_prefix()),
@@ -706,6 +719,10 @@ fn fpu(i: &Instruction) -> Option<String> {
         M::Fldcw => format!("cpu.fpu_control = cpu.r16({});", address(i)),
         M::Fnclex | M::Ffree => String::new(),
         M::Fninit => "cpu.top = 0; cpu.fpu_control = 0x37f;".to_string(),
+        M::Fnsave => format!("cpu.fnsave({});", address(i)),
+        M::Frstor => format!("cpu.frstor({});", address(i)),
+        M::Fnstenv => format!("cpu.fnstenv({});", address(i)),
+        M::Fldenv => format!("cpu.fldenv({});", address(i)),
         _ => return None,
     })
 }

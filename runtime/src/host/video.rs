@@ -2,7 +2,7 @@
 //! the game still runs, with no window, for tests.
 
 use crate::cpu::Cpu;
-use crate::host::gamepad;
+use crate::host::{gamepad, hotkeys};
 use crate::host::gl::{self, Cover, Gl};
 use crate::sys;
 use std::collections::VecDeque;
@@ -13,6 +13,7 @@ mod dialog;
 
 const INIT_VIDEO: u32 = 0x20;
 const INIT_GAMEPAD: u32 = 0x2000;
+const WINDOW_FULLSCREEN: u64 = 0x1;
 const WINDOW_OPENGL: u64 = 0x2;
 const WINDOW_RESIZABLE: u64 = 0x20;
 const GL_CONTEXT_MAJOR_VERSION: c_int = 17;
@@ -33,6 +34,7 @@ const EVENT_KEY_UP: u32 = 0x301;
 const EVENT_MOUSE_MOTION: u32 = 0x400;
 const EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401;
 const EVENT_MOUSE_BUTTON_UP: u32 = 0x402;
+const EVENT_MOUSE_WHEEL: u32 = 0x403;
 const EVENT_GAMEPAD_AXIS: u32 = 0x650;
 const EVENT_GAMEPAD_BUTTON_DOWN: u32 = 0x651;
 const EVENT_GAMEPAD_BUTTON_UP: u32 = 0x652;
@@ -49,6 +51,16 @@ const REFRESH: Duration = Duration::from_micros(16_667);
 pub const DEFAULT_REFRESH: Duration = REFRESH;
 const MK_LBUTTON: u32 = 1;
 const MK_RBUTTON: u32 = 2;
+const MK_MBUTTON: u32 = 0x10;
+const MK_XBUTTON1: u32 = 0x20;
+const MK_XBUTTON2: u32 = 0x40;
+const WM_MBUTTONDOWN: u32 = 0x207;
+const WM_MBUTTONUP: u32 = 0x208;
+const WM_MOUSEWHEEL: u32 = 0x20a;
+const WM_XBUTTONDOWN: u32 = 0x20b;
+const WM_XBUTTONUP: u32 = 0x20c;
+/// One notch of a wheel, as Windows counts it.
+const WHEEL_DELTA: f32 = 120.0;
 const WM_KEYDOWN: u32 = 0x100;
 const WM_KEYUP: u32 = 0x101;
 const WM_CHAR: u32 = 0x102;
@@ -57,9 +69,6 @@ const WM_LBUTTONDOWN: u32 = 0x201;
 const WM_LBUTTONUP: u32 = 0x202;
 const WM_RBUTTONDOWN: u32 = 0x204;
 const WM_RBUTTONUP: u32 = 0x205;
-const KEY_F9: u32 = 0x4000_0042;
-const KEY_F10: u32 = 0x4000_0043;
-const KEY_F11: u32 = 0x4000_0044;
 const STATS_FRAMES: usize = 120;
 /// The frame counter's panel: its top, where its graph starts below that
 /// (after two lines of text), and the graph's height, a pixel a millisecond.
@@ -133,22 +142,30 @@ impl GlScreen {
         let software_renderer: unsafe extern "C" fn(Pointer) -> Pointer = symbol(library, "SDL_CreateSoftwareRenderer");
         let context = create_context(window);
         if context.is_null() {
-            println!("no OpenGL 3.3 here, so the processor draws");
+            crate::runlog::say("no OpenGL 3.3 here, so the processor draws");
             return None;
+        }
+        GL_CONTEXT.store(context, std::sync::atomic::Ordering::Relaxed);
+        GL_WINDOW.store(window, std::sync::atomic::Ordering::Relaxed);
+        let _ = MAKE_CURRENT.set(symbol(library, "SDL_GL_MakeCurrent"));
+        let _ = GET_ERROR.set(symbol(library, "SDL_GetError"));
+        let finish = address(c"glFinish".as_ptr());
+        if !finish.is_null() {
+            let _ = GL_FINISH.set(std::mem::transmute::<Pointer, unsafe extern "C" fn()>(finish));
         }
         let made = (|| {
             let gl = Gl::load(address)?;
             let (renderer, version) = (gl.string(gl::RENDERER), gl.string(gl::VERSION));
             let lower = renderer.to_lowercase();
             if !forced && ["llvmpipe", "softpipe", "swrast", "software"].iter().any(|name| lower.contains(name)) {
-                println!("OpenGL here is software ({renderer}), so the processor draws");
+                crate::runlog::say(&format!("OpenGL here is software ({renderer}), so the processor draws"));
                 return None;
             }
-            println!("OpenGL {version} on {renderer}");
+            crate::runlog::say(&format!("OpenGL {version} on {renderer}"));
             let cover = match Cover::new(&gl) {
                 Ok(cover) => cover,
                 Err(problem) => {
-                    println!("OpenGL can't be used, so the processor draws: {problem}");
+                    crate::runlog::say(&format!("OpenGL can't be used, so the processor draws: {problem}"));
                     return None;
                 }
             };
@@ -196,6 +213,73 @@ impl GlScreen {
 
 type Pointer = *mut c_void;
 
+/// The window's OpenGL context, which follows the game's threads: a context
+/// is current on one thread at a time, and the guest thread that has the turn
+/// (host/threads.rs) is the one that may draw. Dungeon Keeper 2 plays its
+/// movies on a thread of their own.
+static GL_CONTEXT: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static GL_WINDOW: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static MAKE_CURRENT: std::sync::OnceLock<unsafe extern "C" fn(Pointer, Pointer) -> bool> = std::sync::OnceLock::new();
+static GET_ERROR: std::sync::OnceLock<unsafe extern "C" fn() -> *const c_char> = std::sync::OnceLock::new();
+static GL_FINISH: std::sync::OnceLock<unsafe extern "C" fn()> = std::sync::OnceLock::new();
+
+thread_local! {
+    /// Whether the context is current on this host thread. It's made on the
+    /// game's first thread, which has it from the start.
+    static HAS_GL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether this host thread has the context, by its own bookkeeping.
+pub fn gl_here() -> bool {
+    HAS_GL.with(|has| has.get())
+}
+
+/// Marks a new host thread as not having the context yet.
+pub fn gl_not_here() {
+    HAS_GL.with(|has| has.set(false));
+}
+
+/// Gives up the context, before this thread hands the turn on. Everything
+/// drawn so far has to be done before another thread takes the context.
+pub fn gl_release() {
+    let context = GL_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
+    if context.is_null() || !HAS_GL.with(|has| has.get()) {
+        return;
+    }
+    if let Some(finish) = GL_FINISH.get() {
+        unsafe { finish() };
+    }
+    if let Some(make_current) = MAKE_CURRENT.get() {
+        if !unsafe { make_current(GL_WINDOW.load(std::sync::atomic::Ordering::Relaxed), std::ptr::null_mut()) } {
+            gl_problem("release");
+        }
+    }
+    HAS_GL.with(|has| has.set(false));
+}
+
+/// Takes the context, when this thread has the turn again.
+pub fn gl_acquire() {
+    let context = GL_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
+    if context.is_null() || HAS_GL.with(|has| has.get()) {
+        return;
+    }
+    if let Some(make_current) = MAKE_CURRENT.get() {
+        if !unsafe { make_current(GL_WINDOW.load(std::sync::atomic::Ordering::Relaxed), context) } {
+            gl_problem("move");
+        }
+    }
+    HAS_GL.with(|has| has.set(true));
+}
+
+/// Says once that moving the context between threads failed.
+fn gl_problem(what: &str) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let error = GET_ERROR.get().map_or(String::new(), |get_error| unsafe { std::ffi::CStr::from_ptr(get_error()).to_string_lossy().into_owned() });
+        println!("OpenGL: the context's {what} on {:?} failed: {error}", std::thread::current().name());
+    }
+}
+
 pub(crate) unsafe fn symbol<T: Copy>(library: Pointer, name: &str) -> T {
     let found = sys::symbol(library, name);
     assert!(!found.is_null(), "this SDL3 has no {name}");
@@ -219,10 +303,10 @@ pub struct Video {
     fullscreen: bool,
     /// Whether presenting waits for the display's refresh.
     vsync: bool,
+    set_swap_interval: unsafe extern "C" fn(c_int) -> bool,
+    set_render_vsync: unsafe extern "C" fn(Pointer, c_int) -> bool,
     display_for_window: unsafe extern "C" fn(Pointer) -> u32,
     display_mode: unsafe extern "C" fn(u32) -> *const DisplayMode,
-    /// Mouse buttons held, as SDL numbers them, one bit each.
-    buttons: u32,
     /// True while the game holds the cursor in place during a drag, so the
     /// pointer follows the mouse's movement rather than its position.
     relative: bool,
@@ -285,13 +369,18 @@ impl Video {
             let choice = std::env::var("RECOMP_GLIDE").unwrap_or_default();
             let mut window = std::ptr::null_mut();
             let mut screen = None;
+            // The launcher, or --fullscreen, can ask for fullscreen. The window is made that
+            // way: switched afterwards, it showed as a window, off to one side, until the
+            // game first read its events, about a second later (user, 2026-12-04).
+            let fullscreen = std::env::var_os("RECOMP_FULLSCREEN").is_some_and(|value| value == "1");
+            let flags = WINDOW_RESIZABLE | if fullscreen { WINDOW_FULLSCREEN } else { 0 };
             if choice != "cpu" {
                 let set_attribute: unsafe extern "C" fn(c_int, c_int) -> bool = symbol(library, "SDL_GL_SetAttribute");
                 let destroy_window: unsafe extern "C" fn(Pointer) = symbol(library, "SDL_DestroyWindow");
                 set_attribute(GL_CONTEXT_MAJOR_VERSION, 3);
                 set_attribute(GL_CONTEXT_MINOR_VERSION, 3);
                 set_attribute(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_CORE);
-                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, WINDOW_RESIZABLE | WINDOW_OPENGL);
+                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, flags | WINDOW_OPENGL);
                 if !window.is_null() {
                     screen = GlScreen::open(library, window, choice == "gpu");
                     if screen.is_none() {
@@ -301,7 +390,7 @@ impl Video {
                 }
             }
             if window.is_null() {
-                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, WINDOW_RESIZABLE);
+                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, flags);
             }
             if window.is_null() {
                 return None;
@@ -332,12 +421,12 @@ impl Video {
             };
             hide_cursor();
             let set_fullscreen: unsafe extern "C" fn(Pointer, bool) -> bool = symbol(library, "SDL_SetWindowFullscreen");
-            // The launcher, or --fullscreen, can ask for it.
-            let fullscreen = std::env::var_os("RECOMP_FULLSCREEN").is_some_and(|value| value == "1");
             if fullscreen {
-                set_fullscreen(window, true);
+                // Wait until the system has made it so.
+                let sync: unsafe extern "C" fn(Pointer) -> bool = symbol(library, "SDL_SyncWindow");
+                sync(window);
             }
-            Some(Video {
+            let mut video = Video {
                 window,
                 renderer,
                 texture,
@@ -350,9 +439,10 @@ impl Video {
                 present_time: 0.0,
                 fullscreen,
                 vsync,
+                set_swap_interval: symbol(library, "SDL_GL_SetSwapInterval"),
+                set_render_vsync: symbol(library, "SDL_SetRenderVSync"),
                 display_for_window: symbol(library, "SDL_GetDisplayForWindow"),
                 display_mode: symbol(library, "SDL_GetCurrentDisplayMode"),
-                buttons: 0,
                 relative: false,
                 remainder: (0.0, 0.0),
                 set_relative: symbol(library, "SDL_SetWindowRelativeMouseMode"),
@@ -377,7 +467,18 @@ impl Video {
                 set_scale: symbol(library, "SDL_SetRenderScale"),
                 show_cursor: symbol(library, "SDL_ShowCursor"),
                 hide_cursor: symbol(library, "SDL_HideCursor"),
-            })
+            };
+            if fullscreen {
+                // With OpenGL on Wayland the buffer being drawn to can still have the size the
+                // window was made with while the window already reports the screen's: the next
+                // swap brings the new one. The opening logo, shown with that first buffer, was
+                // placed for 1920x1080 in 1280x960 and stretched, off to the right and cut
+                // (user, 2026-12-04). So two black pictures go first.
+                for _ in 0..2 {
+                    video.present_gl(Picture::Last, false);
+                }
+            }
+            Some(video)
         }
     }
 }
@@ -407,6 +508,21 @@ impl Video {
     }
 
     pub fn vsync(&self) -> bool {
+        self.vsync
+    }
+
+    /// Turns waiting for the display's refresh on or off while the game runs.
+    /// Returns whether it's on now: a driver can refuse either.
+    fn set_vsync(&mut self, wanted: bool) -> bool {
+        let done = unsafe {
+            match self.gl {
+                Some(_) => (self.set_swap_interval)(wanted as c_int),
+                None => (self.set_render_vsync)(self.renderer, wanted as c_int),
+            }
+        };
+        if done {
+            self.vsync = wanted;
+        }
         self.vsync
     }
 
@@ -617,8 +733,9 @@ impl Video {
 /// movement instead.
 pub fn set_cursor(cpu: &mut Cpu, x: u32, y: u32) {
     cpu.host.pointer = (x.min(639), y.min(479));
+    let held = cpu.host.mouse.buttons;
     if let Some(video) = cpu.host.video.as_mut() {
-        if video.buttons != 0 && !video.relative {
+        if held != 0 && !video.relative {
             video.relative = true;
             video.remainder = (0.0, 0.0);
             unsafe { (video.set_relative)(video.window, true) };
@@ -648,6 +765,10 @@ impl Video {
 /// Shows an error to the player, in a box if SDL3 can, and always on the console.
 pub fn show_error(title: &str, text: &str) {
     eprintln!("{text}");
+    // A scripted run has nobody to close the box: it would wait for ever.
+    if std::env::var_os("RECOMP_SCRIPT").is_some() {
+        return;
+    }
     unsafe {
         let library = sys::open_sdl();
         if library.is_null() {
@@ -700,45 +821,130 @@ fn virtual_key(key: u32) -> Option<u32> {
     })
 }
 
+/// What the real mouse is doing.
+#[derive(Default)]
+pub struct Mouse {
+    /// Buttons held, as SDL numbers them, one bit each.
+    buttons: u32,
+    /// A wheel's travel short of a whole notch, in Windows' units.
+    wheel: f32,
+}
+
+/// Windows' MK_ flags for the SDL buttons held (bit N for button N).
+fn mouse_keys(buttons: u32) -> u32 {
+    let mut keys = 0;
+    for (button, flag) in [(1, MK_LBUTTON), (2, MK_MBUTTON), (3, MK_RBUTTON), (4, MK_XBUTTON1), (5, MK_XBUTTON2)] {
+        if buttons & (1 << button) != 0 {
+            keys |= flag;
+        }
+    }
+    keys
+}
+
+/// The mouse buttons every mouse message reports as held, as Windows does: the
+/// mouse's own and the ones the controller is clicking with. A game may take
+/// the held buttons from any mouse message, a move included.
+pub fn held_keys(cpu: &Cpu) -> u32 {
+    mouse_keys(cpu.host.mouse.buttons) | cpu.host.pad.held_buttons()
+}
+
+/// The message and wParam for a mouse button going down or up, with `held` the
+/// buttons down after the change. Nothing for a button Windows has no name for.
+fn button_message(button: u8, down: bool, held: u32) -> Option<(u32, u32)> {
+    let (pressed, released, which) = match button {
+        1 => (WM_LBUTTONDOWN, WM_LBUTTONUP, 0),
+        2 => (WM_MBUTTONDOWN, WM_MBUTTONUP, 0),
+        3 => (WM_RBUTTONDOWN, WM_RBUTTONUP, 0),
+        // The side buttons share a message, which names the button in the high word.
+        4 => (WM_XBUTTONDOWN, WM_XBUTTONUP, 1),
+        5 => (WM_XBUTTONDOWN, WM_XBUTTONUP, 2),
+        _ => return None,
+    };
+    Some((if down { pressed } else { released }, which << 16 | held))
+}
+
+/// Whole notches in a wheel's travel plus what's left over from before, in
+/// Windows' units, and the new rest: a smooth wheel's fractions add up.
+fn wheel_notches(rest: f32, turned: f32) -> (i32, f32) {
+    let travel = rest + turned * WHEEL_DELTA;
+    let notches = (travel / WHEEL_DELTA).trunc();
+    (notches as i32, travel - notches * WHEEL_DELTA)
+}
+
+/// For the script steps: a mouse event as SDL would deliver it, through the
+/// same code as a real one. `button` 1-5 presses or releases that button; 0
+/// moves the pointer by (dx, dy) window pixels.
+pub(crate) fn script_mouse(cpu: &mut Cpu, button: u8, down: bool, dx: f32, dy: f32) {
+    let mut event = Event([0; 128]);
+    let kind = if button == 0 {
+        EVENT_MOUSE_MOTION
+    } else if down {
+        EVENT_MOUSE_BUTTON_DOWN
+    } else {
+        EVENT_MOUSE_BUTTON_UP
+    };
+    event.0[0..4].copy_from_slice(&kind.to_le_bytes());
+    event.0[24] = button;
+    event.set_f32(36, dx);
+    event.set_f32(40, dy);
+    handle_event(cpu, &event);
+}
+
+/// For the script's `wheel` step: the wheel turned by `notches`, positive away
+/// from the player.
+pub(crate) fn script_wheel(cpu: &mut Cpu, notches: f32) {
+    let mut event = Event([0; 128]);
+    event.0[0..4].copy_from_slice(&EVENT_MOUSE_WHEEL.to_le_bytes());
+    event.set_f32(28, notches);
+    handle_event(cpu, &event);
+}
+
 pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
     match event.u32_at(0) {
         EVENT_QUIT => std::process::exit(0),
         EVENT_MOUSE_MOTION => {
-            let video = cpu.host.video.as_mut().unwrap();
-            if !video.relative {
-                // The game has the mouse to itself, as the fullscreen original
-                // did: the window holds on to it, so the pointer can't leave
-                // the picture into the letterbox bars, where the game's pointer
-                // would stay at the edge until the cursor came back. Dialogs
-                // drawn by the runtime release it while they are open.
-                video.relative = true;
-                video.remainder = (0.0, 0.0);
-                unsafe { (video.set_relative)(video.window, true) };
-            }
-            let (x, y) = if video.relative {
-                // The game put the cursor back where the drag began: add the
-                // travel to that, in game pixels.
-                let (dx, dy) = (event.f32_at(36) + video.remainder.0, event.f32_at(40) + video.remainder.1);
+            // The pointer follows the mouse's movement. A script's `mousemove`
+            // runs without a window too.
+            let (mut dx, mut dy) = (event.f32_at(36), event.f32_at(40));
+            if let Some(video) = cpu.host.video.as_mut() {
+                if !video.relative {
+                    // The game has the mouse to itself, as the fullscreen original
+                    // did: the window holds on to it, so the pointer can't leave
+                    // the picture into the letterbox bars, where the game's pointer
+                    // would stay at the edge until the cursor came back. Dialogs
+                    // drawn by the runtime release it while they are open.
+                    video.relative = true;
+                    video.remainder = (0.0, 0.0);
+                    unsafe { (video.set_relative)(video.window, true) };
+                }
+                // What's short of a game pixel is kept for the next event.
+                (dx, dy) = (dx + video.remainder.0, dy + video.remainder.1);
                 video.remainder = (dx.fract(), dy.fract());
-                let (x, y) = cpu.host.pointer;
-                ((x as f32 + dx.trunc()).clamp(0.0, 639.0) as u32, (y as f32 + dy.trunc()).clamp(0.0, 479.0) as u32)
-            } else {
-                (event.f32_at(28).clamp(0.0, 639.0) as u32, event.f32_at(32).clamp(0.0, 479.0) as u32)
-            };
+            }
+            let (x, y) = cpu.host.pointer;
+            let (x, y) = ((x as f32 + dx.trunc()).clamp(0.0, 639.0) as u32, (y as f32 + dy.trunc()).clamp(0.0, 479.0) as u32);
             cpu.host.pointer = (x, y);
-            cpu.host.post((WM_MOUSEMOVE, 0, x | (y << 16)));
+            let held = held_keys(cpu);
+            cpu.host.post((WM_MOUSEMOVE, held, x | (y << 16)));
         }
         kind @ (EVENT_MOUSE_BUTTON_DOWN | EVENT_MOUSE_BUTTON_UP) => {
             let down = kind == EVENT_MOUSE_BUTTON_DOWN;
             let (x, y) = cpu.host.pointer;
-            let video = cpu.host.video.as_mut().unwrap();
             let bit = 1u32 << (event.0[24] & 31);
-            video.buttons = if down { video.buttons | bit } else { video.buttons & !bit };
-            let position = x | (y << 16);
-            match event.0[24] {
-                1 => cpu.host.post((if down { WM_LBUTTONDOWN } else { WM_LBUTTONUP }, if down { MK_LBUTTON } else { 0 }, position)),
-                3 => cpu.host.post((if down { WM_RBUTTONDOWN } else { WM_RBUTTONUP }, if down { MK_RBUTTON } else { 0 }, position)),
-                _ => {}
+            let buttons = &mut cpu.host.mouse.buttons;
+            *buttons = if down { *buttons | bit } else { *buttons & !bit };
+            if let Some((message, wparam)) = button_message(event.0[24], down, held_keys(cpu)) {
+                cpu.host.post((message, wparam, x | (y << 16)));
+            }
+        }
+        EVENT_MOUSE_WHEEL => {
+            let (notches, rest) = wheel_notches(cpu.host.mouse.wheel, event.f32_at(28));
+            cpu.host.mouse.wheel = rest;
+            if notches != 0 {
+                let delta = (notches * WHEEL_DELTA as i32) as u32 & 0xffff;
+                let held = held_keys(cpu);
+                let (x, y) = cpu.host.pointer;
+                cpu.host.post((WM_MOUSEWHEEL, delta << 16 | held, x | (y << 16)));
             }
         }
         EVENT_GAMEPAD_ADDED => {
@@ -752,30 +958,18 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
             gamepad::set_axis(cpu, event.0[20], value as f32 / i16::MAX as f32);
         }
         kind @ (EVENT_GAMEPAD_BUTTON_DOWN | EVENT_GAMEPAD_BUTTON_UP) => {
-            gamepad::set_button(cpu, event.0[20], kind == EVENT_GAMEPAD_BUTTON_DOWN);
+            let down = kind == EVENT_GAMEPAD_BUTTON_DOWN;
+            // A button the player made a hotkey does that and doesn't reach the game.
+            if run_hotkey(cpu, hotkeys::action(hotkeys::pad(event.0[20])), down) {
+                return;
+            }
+            gamepad::set_button(cpu, event.0[20], down);
         }
         kind @ (EVENT_KEY_DOWN | EVENT_KEY_UP) => {
             let key = event.u32_at(28);
             let down = kind == EVENT_KEY_DOWN;
-            if key == KEY_F10 {
-                if down {
-                    toggle_stats(cpu);
-                }
-                return;
-            }
-            if key == KEY_F9 {
-                if down {
-                    cpu.host.f9_presses += 1;
-                }
-                return;
-            }
-            if key == KEY_F11 {
-                if down {
-                    if let Some(video) = cpu.host.video.as_mut() {
-                        video.fullscreen = !video.fullscreen;
-                        unsafe { (video.set_fullscreen)(video.window, video.fullscreen) };
-                    }
-                }
+            // The port's own keys, as the launcher's "Hotkeys..." page set them.
+            if run_hotkey(cpu, hotkeys::action(key), down) {
                 return;
             }
             cpu.host.input.key(event.u32_at(24), down);
@@ -790,6 +984,58 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
         }
         _ => {}
     }
+}
+
+/// Turns waiting for the display's refresh on or off, says which, and keeps the
+/// choice for the next start. Scripted runs don't keep it, so one test run can't
+/// change the next.
+fn toggle_vsync(cpu: &mut Cpu) {
+    use crate::host::hotkeys;
+    let Some(video) = cpu.host.video.as_mut() else { return };
+    let wanted = !video.vsync;
+    let on = video.set_vsync(wanted);
+    if on != wanted {
+        crate::host::show_note(cpu, "VSync can't be changed here");
+        return;
+    }
+    if !cpu.host.script.scripted {
+        crate::host::launcher::save_setting(cpu.host.title, "vsync", if on { "1" } else { "0" });
+    }
+    let key = hotkeys::display_name(hotkeys::key(hotkeys::VSYNC));
+    crate::host::show_note(cpu, &format!("VSync {} ({key})", if on { "on" } else { "off" }));
+}
+
+/// A script's `hotkey:NAME` step: does what pressing that hotkey's key does.
+pub fn script_hotkey(cpu: &mut Cpu, name: &str) {
+    use crate::host::hotkeys;
+    let Some(index) = hotkeys::HOTKEYS.iter().position(|hotkey| hotkey.name == name) else {
+        println!("no hotkey {name}");
+        return;
+    };
+    println!("hotkey {name}");
+    run_hotkey(cpu, hotkeys::action(hotkeys::key(index)), true);
+}
+
+/// Does what a hotkey (a key or controller button the launcher's "Hotkeys..." page set)
+/// stands for, on its press. True when it was one, so the game doesn't get it.
+fn run_hotkey(cpu: &mut Cpu, hotkey: Option<usize>, down: bool) -> bool {
+    let Some(hotkey) = hotkey else { return false };
+    if !down {
+        return true;
+    }
+    match hotkey {
+        hotkeys::STATS => toggle_stats(cpu),
+        hotkeys::VSYNC => toggle_vsync(cpu),
+        hotkeys::FRAME_RATE => cpu.host.f9_presses += 1,
+        hotkeys::FULLSCREEN => {
+            if let Some(video) = cpu.host.video.as_mut() {
+                video.fullscreen = !video.fullscreen;
+                unsafe { (video.set_fullscreen)(video.window, video.fullscreen) };
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 /// Reads input and shows the current frame, at most once per display refresh.
@@ -874,4 +1120,36 @@ pub fn pump(cpu: &mut Cpu) {
         }
     }
     cpu.host.video = Some(video);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_messages_report_every_button_held() {
+        assert_eq!(mouse_keys(0), 0);
+        assert_eq!(mouse_keys(1 << 1 | 1 << 3), MK_LBUTTON | MK_RBUTTON);
+        assert_eq!(mouse_keys(1 << 2), MK_MBUTTON);
+        assert_eq!(mouse_keys(1 << 4 | 1 << 5), MK_XBUTTON1 | MK_XBUTTON2);
+    }
+
+    #[test]
+    fn each_button_has_its_message() {
+        assert_eq!(button_message(2, true, MK_MBUTTON), Some((WM_MBUTTONDOWN, MK_MBUTTON)));
+        // A release keeps what's still held.
+        assert_eq!(button_message(2, false, MK_LBUTTON), Some((WM_MBUTTONUP, MK_LBUTTON)));
+        assert_eq!(button_message(4, true, MK_XBUTTON1), Some((WM_XBUTTONDOWN, 1 << 16 | MK_XBUTTON1)));
+        assert_eq!(button_message(5, false, 0), Some((WM_XBUTTONUP, 2 << 16)));
+        assert_eq!(button_message(9, true, 0), None);
+    }
+
+    #[test]
+    fn a_smooth_wheel_adds_up_to_notches() {
+        assert_eq!(wheel_notches(0.0, 1.0), (1, 0.0));
+        assert_eq!(wheel_notches(0.0, -2.0), (-2, 0.0));
+        let (notches, rest) = wheel_notches(0.0, 0.5);
+        assert_eq!((notches, rest), (0, 60.0));
+        assert_eq!(wheel_notches(rest, 0.5), (1, 0.0));
+    }
 }

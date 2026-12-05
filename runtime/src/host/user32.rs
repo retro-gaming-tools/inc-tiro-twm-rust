@@ -131,10 +131,16 @@ fn system_parameter(action: u32) -> &'static [u32] {
 
 fn peek_message(cpu: &mut Cpu, at: u32, first: u32, last: u32, flags: u32) -> u32 {
     const REMOVE: u32 = 1;
-    script::advance(cpu);
-    video::pump(cpu);
-    gamepad::advance(cpu);
-    audio::pump(cpu);
+    // The game's other threads get their turn once a frame (threads.rs).
+    super::threads::yield_now();
+    // The script, the window, the gamepad and the sound belong to the main
+    // thread; another thread's message loop only takes its messages.
+    if super::threads::is_main() {
+        script::advance(cpu);
+        video::pump(cpu);
+        gamepad::advance(cpu);
+        audio::pump(cpu);
+    }
     let Some((message, wparam, lparam)) = take_message(&mut cpu.host.messages, first, last, flags & REMOVE != 0) else { return 0 };
     cpu.fill(at, MSG_SIZE, 0);
     let window = cpu.host.window;

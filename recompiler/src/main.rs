@@ -535,8 +535,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Callbacks from a timer came on another thread, which loops must make up for.
-    let timers = files.iter().filter_map(|(_, _, file)| pe::Image::parse(file)).any(|image| image.imports.iter().any(|import| import.name.as_deref() == Some("timeSetEvent")));
+    // Callbacks from a timer came on another thread, which loops must make up
+    // for; and a game with threads needs loops to give up the turn now and
+    // then, as Windows preempts a thread that busy-waits (host/threads.rs).
+    let timers = files.iter().filter_map(|(_, _, file)| pe::Image::parse(file)).any(|image| {
+        image.imports.iter().any(|import| matches!(import.name.as_deref(), Some("timeSetEvent") | Some("CreateThread")))
+    });
     lift::POLLS.store(timers, std::sync::atomic::Ordering::Relaxed);
     let mut stats = lift::Stats::default();
     let mut modules = Vec::new();

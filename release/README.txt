@@ -40,7 +40,7 @@ Installation
 3. Start the program (the .exe on Windows, the .AppImage on Linux) and choose
    your game folder in the launcher, or drop the folder onto its window.
 
-Your settings are saved in settings.ini beside the program.
+Your settings are saved in incubation-rust.settings.ini beside the program.
 
 Windows may warn that the program is from an unknown publisher, because it is
 not code-signed. Choose "More info", then "Run anyway".
@@ -75,9 +75,10 @@ output; keep only the patch's copy.
 
 Features
 --------
-- The 3dfx Glide renderer, drawn by the graphics card with OpenGL 3.3 or on
-  the CPU, at higher resolutions than the original. No 3dfx card or Glide
-  wrapper needed. The original software renderer is still available.
+- The 3dfx Glide renderer, drawn by the graphics card with OpenGL 3.3 (or on
+  the CPU where there is none), at higher resolutions than the original. No
+  3dfx card or Glide wrapper needed. The original software renderer is still
+  available.
 - A launcher for the game folder, resolution, window or fullscreen, renderer
   and options. It checks that your game files are the right version.
 - The Wilderness Missions add-on, which you start from the launcher.

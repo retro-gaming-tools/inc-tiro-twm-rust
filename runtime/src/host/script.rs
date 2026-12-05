@@ -2,7 +2,8 @@
 //!
 //! `RECOMP_SCRIPT` holds steps separated by spaces: `wait:SECONDS`, `shot:NAME`
 //! (written to `RECOMP_OUT`), `move:X,Y`, `click:X,Y`, `key:CODE` (a virtual
-//! key), `type:TEXT` (characters, as typed), `fps` (the
+//! key), `mousedown:N`, `mouseup:N`, `mousemove:DX,DY` and `wheel:NOTCHES`
+//! (real mouse events), `type:TEXT` (characters, as typed), `fps` (the
 //! frame rate since the last `fps`), `stick:X,Y` (the left stick, from -1 to 1),
 //! `pad:south`, `pad:east` or `pad:start` (a controller button), `trigger:rt` or
 //! `trigger:lt` (a trigger pressed and released), `peek:ADDRESS` (prints the
@@ -195,12 +196,26 @@ pub fn advance(cpu: &mut Cpu) {
                 let (x, y) = pair(value);
                 cpu.host.pointer = (x, y);
                 let position = x | (y << 16);
-                cpu.host.post((WM_MOUSEMOVE, 0, position));
+                // Buttons held by `mousedown` stay held, as with a real mouse.
+                let held = crate::host::video::held_keys(cpu);
+                cpu.host.post((WM_MOUSEMOVE, held, position));
                 if name == "click" {
-                    cpu.host.post((WM_LBUTTONDOWN, MK_LBUTTON, position));
-                    cpu.host.post((WM_LBUTTONUP, 0, position));
+                    cpu.host.post((WM_LBUTTONDOWN, MK_LBUTTON | held, position));
+                    cpu.host.post((WM_LBUTTONUP, held, position));
                 }
             }
+            // `mousedown:N` / `mouseup:N` (1 left, 2 middle, 3 right, 4 and 5
+            // the side buttons), `mousemove:DX,DY` and `wheel:NOTCHES` (positive
+            // away from the player): real mouse events, as SDL delivers them,
+            // through the same code as a player's.
+            "mousedown" | "mouseup" => {
+                crate::host::video::script_mouse(cpu, value.parse().unwrap_or(1), name == "mousedown", 0.0, 0.0);
+            }
+            "mousemove" => {
+                let (x, y) = value.split_once(',').unwrap_or((value, "0"));
+                crate::host::video::script_mouse(cpu, 0, false, x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+            }
+            "wheel" => crate::host::video::script_wheel(cpu, value.parse().unwrap_or(1.0)),
             "key" => {
                 let code = value.parse().unwrap_or(0);
                 cpu.host.post((WM_KEYDOWN, code, 0));
@@ -284,6 +299,8 @@ pub fn advance(cpu: &mut Cpu) {
             "f9" => {
                 cpu.host.f9_presses += 1;
             }
+            // Presses one of the port's hotkeys, by its name in `host/hotkeys.rs`.
+            "hotkey" => crate::host::video::script_hotkey(cpu, value),
             "audio" => {
                 println!("sound peak {:.3}, music peak {:.3}", cpu.host.audio.peak, cpu.host.audio.peak_music);
                 cpu.host.audio.peak = 0.0;

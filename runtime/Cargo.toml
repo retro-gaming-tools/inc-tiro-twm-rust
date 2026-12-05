@@ -6,6 +6,9 @@ edition = "2021"
 [dependencies]
 sha2 = "=0.10.8"
 lewton = "=0.10.2"
+# Shared by every runtime, own copies too: `./port` mounts it, and the
+# generated repo carries it beside `runtime/`.
+recomp-disc = { path = "../disc" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
