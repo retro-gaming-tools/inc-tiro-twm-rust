@@ -3,7 +3,12 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=icon.rc");
     println!("cargo:rerun-if-changed=icon.ico");
-    if std::env::var("CARGO_CFG_TARGET_OS").unwrap() != "windows" {
+    let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    // macOS runs the game on the main thread, whose stack the linker sets.
+    for argument in recomp_host::platform::link_arguments(&target) {
+        println!("cargo:rustc-link-arg={argument}");
+    }
+    if target != "windows" {
         return;
     }
     let object = format!("{}/icon.o", std::env::var("OUT_DIR").unwrap());

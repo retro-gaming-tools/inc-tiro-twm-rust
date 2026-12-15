@@ -2,6 +2,23 @@
 
 Newest first. Each version has a tag `v<version>`, and `./changes.sh <old> <new>` shows the full diff between two of them, such as `./changes.sh 0.4-beta 0.5-beta`.
 
+## 0.8-beta (2026-12-15)
+
+- **Anti-aliasing** (MSAA 2x, 4x or 8x) smooths the edges of the Glide renderer's 3D: a new launcher row *Anti-aliasing*, **F6** in the game, or `--msaa=2`, `4` or `8` on the command line. Off by default.
+- The launcher's settings are on tabs: *Main*, *Graphics*, *Hotkeys* and *Advanced* (LB and RB, Q and E, Page Up and Page Down, Ctrl+Tab, or a click). *Skip launcher next time* is on the *Advanced* tab, and the hotkeys are listed in the order of their keys.
+- VSync has a row on the *Graphics* tab and is now off by default, for a little less input delay; turn it on there or with **F7** if you see tearing.
+- The launcher keeps your settings when you press *Quit* too, not only *Start game*.
+- A new frame counter (**F10** or RB): frames a second, the average frame time and a graph, on a see-through card.
+- Saving with the controller: press A on a slot in the save window, then A on it again. A new save gets the name *Save* and its number (*Spielstand* in German); an old one keeps its name.
+- The *Give up?* question has a pointer that the mouse and the controller's sticks move, as in the game; the controller couldn't move the cursor there before.
+- Typed save names keep capitals, spaces, "-", "." and umlauts such as ä and ß, as your keyboard types them; before, they came out in lower case and lost most punctuation.
+- Most of the game's sounds are recorded at 22 or 11 kHz; they now sound cleaner, without the faint high whistle and grit they had.
+- Memory is handled more robustly over long sessions: freed memory is reused better, sound buffers are released once the game is done with them, and a request too large for the game's memory is refused and logged instead of overwriting other data.
+- On Linux, a crash writes its report into `incubation-rust.log`, to attach to an issue.
+- A save that can't be written, such as on a full disk, is reported to the game and in the log instead of leaving a file cut short.
+- Another release of the game whose program code is the same as the GOG release's, such as a translated one, is accepted with a warning in the launcher instead of being refused.
+- The port can be built from source on macOS, based on abaranoff's pull request [#1](https://github.com/retro-gaming-tools/inc-tiro-twm-rust/pull/1) (thank you); see *Building on macOS* in the README. Releases are still Windows and Linux only.
+
 ## 0.7-beta (2026-12-05)
 
 - Crackling in the sound is fixed: a little less sound was made than the sound card played, and the gaps that left could be heard.

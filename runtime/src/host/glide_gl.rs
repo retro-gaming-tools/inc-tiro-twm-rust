@@ -10,6 +10,12 @@
 //! Buffers keep the game's top row first (see `gl`). 2D that the game writes
 //! to the frame buffer is uploaded as a 640x480 texture and drawn over the
 //! buffer, leaving out the pixels the game didn't write.
+//!
+//! With anti-aliasing (`recomp_msaa`), each of the two buffers has a
+//! multisampled copy that the 3D (triangles and clears) is drawn into. Only
+//! the back buffer is drawn into, and it's resolved into its texture before
+//! anything else reads or writes it, and at the swap, so the front buffer's
+//! texture is always the picture.
 
 use super::gl::{self, Cover, Gl};
 use super::glide_raster::{Pipeline, Snapshot, Texture, Vertex};
@@ -234,6 +240,9 @@ pub struct Gpu {
     pub counts: Counts,
     /// The settings and texture the last group of triangles was drawn with.
     last_drawn: Option<(Pipeline, usize)>,
+    /// Each buffer's multisampled copy, and the samples per pixel (1 is off).
+    msaa: [recomp_msaa::Multisampled; 2],
+    pub samples: i32,
 }
 
 /// Work sent to the card in one frame, to see where its time goes.
@@ -368,6 +377,9 @@ impl Gpu {
             vertices: Vec::new(),
             counts: Counts::default(),
             last_drawn: None,
+            msaa: [recomp_msaa::Multisampled::new(), recomp_msaa::Multisampled::new()],
+            // `RECOMP_MSAA`, from the launcher's row or `--msaa=N`.
+            samples: recomp_msaa::card().map_or(1, |card| card.level(recomp_msaa::chosen(1))),
         };
         let error = unsafe { (gl.get_error)() };
         if error != 0 {
@@ -376,9 +388,49 @@ impl Gpu {
         Ok(gpu)
     }
 
-    /// The buffer's picture, for the window.
+    /// The buffer's picture, for the window: the front buffer, resolved at the swap.
     pub fn texture(&self, buffer: usize) -> u32 {
         self.buffers[buffer].texture
+    }
+
+    /// Where 3D drawn on a buffer goes: its multisampled copy when anti-aliasing is on, which
+    /// first takes the buffer's picture when that is newer (2D written since).
+    fn drawing(&mut self, buffer: usize) -> u32 {
+        let plain = self.buffers[buffer].framebuffer;
+        let Some(card) = recomp_msaa::card() else { return plain };
+        let shape = recomp_msaa::Shape { width: self.width, height: self.height, count: self.samples, far: 0.0 };
+        // The two buffers share one depth buffer, as they do without anti-aliasing.
+        let shared = self.msaa[1 - buffer].depth();
+        let drawing = self.msaa[buffer].drawing(card, shape, plain, shared);
+        if drawing.start_from_texture {
+            self.aim(drawing.framebuffer, self.width, self.height);
+            unsafe { (self.gl.disable)(gl::BLEND) };
+            self.last_drawn = None;
+            self.cover.draw(self.gl, self.buffers[buffer].texture, false, false);
+        }
+        drawing.framebuffer
+    }
+
+    /// Brings a buffer's own picture up to date with what was drawn into its samples, before it
+    /// is read or written another way.
+    pub fn resolve(&mut self, buffer: usize) {
+        if let Some(card) = recomp_msaa::card() {
+            self.msaa[buffer].resolve(card, self.buffers[buffer].framebuffer, self.width, self.height);
+        }
+    }
+
+    /// Changes the samples per pixel (the anti-aliasing hotkey): both buffers keep their
+    /// pictures, and get new samples at their next draw. The caller has drawn what was queued.
+    pub fn set_samples(&mut self, samples: i32) {
+        if let Some(card) = recomp_msaa::card() {
+            // The buffer that borrows the other's depth goes first.
+            let order = if self.msaa[0].borrows_depth() { [0, 1] } else { [1, 0] };
+            for buffer in order {
+                self.msaa[buffer].clear(card, self.buffers[buffer].framebuffer, self.width, self.height);
+            }
+        }
+        self.samples = samples;
+        self.last_drawn = None;
     }
 
     /// Draws to all of a buffer.
@@ -533,7 +585,8 @@ impl Gpu {
             return;
         }
         let gl = self.gl;
-        self.aim(self.buffers[buffer].framebuffer, self.width, self.height);
+        let framebuffer = self.drawing(buffer);
+        self.aim(framebuffer, self.width, self.height);
         unsafe {
             (gl.use_program)(self.program);
             (gl.bind_vertex_array)(self.array);
@@ -559,7 +612,8 @@ impl Gpu {
     /// Clears a buffer's colour, as 0xRRGGBB, its depth, as `1/w`, or both.
     pub fn clear(&mut self, buffer: usize, color: Option<u32>, depth: Option<f32>) {
         let gl = self.gl;
-        self.aim(self.buffers[buffer].framebuffer, self.width, self.height);
+        let framebuffer = self.drawing(buffer);
+        self.aim(framebuffer, self.width, self.height);
         let mut what = 0;
         self.last_drawn = None;
         unsafe {
@@ -583,6 +637,9 @@ impl Gpu {
     /// the marker colour means the game wrote nothing.
     pub fn write_flat(&mut self, buffer: usize, pixels: &[u16]) {
         let gl = self.gl;
+        // Over the buffer's own picture, which the next 3D starts its samples from.
+        self.resolve(buffer);
+        self.msaa[buffer].written();
         self.aim(self.buffers[buffer].framebuffer, self.width, self.height);
         unsafe {
             (gl.active_texture)(gl::TEXTURE0);
@@ -600,6 +657,7 @@ impl Gpu {
     pub fn read_flat(&mut self, buffer: usize, pixels: &mut [u16]) {
         let small = [0, 0, GAME_WIDTH as i32, GAME_HEIGHT as i32];
         self.counts.reads += 1;
+        self.resolve(buffer);
         self.copy(self.buffers[buffer].framebuffer, self.whole(), self.small.framebuffer, small);
         unsafe {
             (self.gl.bind_framebuffer)(gl::READ_FRAMEBUFFER, self.small.framebuffer);
@@ -620,11 +678,13 @@ impl Gpu {
     /// Keeps an area of a buffer, in its pixels, from before the pointer is drawn there.
     pub fn keep_under_pointer(&mut self, buffer: usize, area: [i32; 4]) {
         let [_, _, width, height] = area;
+        self.resolve(buffer);
         self.copy(self.buffers[buffer].framebuffer, area, self.pointer.framebuffer, [0, 0, width, height]);
     }
 
     /// Makes the scene from a buffer, with the kept area put back over the pointer.
     pub fn keep_scene(&mut self, buffer: usize, under_pointer: Option<[i32; 4]>) {
+        self.resolve(buffer);
         self.copy(self.buffers[buffer].framebuffer, self.whole(), self.scene.framebuffer, self.whole());
         if let Some(area) = under_pointer {
             let [_, _, width, height] = area;
@@ -634,6 +694,8 @@ impl Gpu {
 
     /// Starts a buffer from the scene.
     pub fn restore_scene(&mut self, buffer: usize) {
+        // The whole picture is replaced: what the samples held is dropped.
         self.copy(self.scene.framebuffer, self.whole(), self.buffers[buffer].framebuffer, self.whole());
+        self.msaa[buffer].written();
     }
 }

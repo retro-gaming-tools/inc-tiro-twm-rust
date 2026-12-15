@@ -9,6 +9,12 @@ lewton = "=0.10.2"
 # Shared by every runtime, own copies too: `./port` mounts it, and the
 # generated repo carries it beside `runtime/`.
 recomp-disc = { path = "../disc" }
+# The same way: where settings and files go, and more of the launcher over time.
+recomp-host = { path = "../host" }
+# And the frame counter and notes drawn over the game.
+recomp-hud = { path = "../hud" }
+# And anti-aliasing (MSAA) for Glide drawn by the graphics card.
+recomp-msaa = { path = "../msaa" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -53,11 +53,14 @@ pub struct Pad {
     /// Fractions of a pixel carried over, so slow movement still moves.
     leftover: [f32; 2],
     held: u32,
+    /// The last click the game got came from the controller, not the mouse
+    /// (`host::click_from_controller`).
+    pub clicked: bool,
 }
 
 impl Default for Pad {
     fn default() -> Pad {
-        Pad { sticks: [[0.0; 2]; 2], triggers: [false; 2], last: Instant::now(), leftover: [0.0; 2], held: 0 }
+        Pad { sticks: [[0.0; 2]; 2], triggers: [false; 2], last: Instant::now(), leftover: [0.0; 2], held: 0, clicked: false }
     }
 }
 
@@ -96,16 +99,24 @@ fn set_trigger(cpu: &mut Cpu, index: usize, button: u8, value: f32) {
     }
 }
 
+/// How far the sticks move the pointer in `elapsed` seconds, in pixels, x
+/// and y: the left stick fast, the right one for small targets. The
+/// runtime's question box (`video::dialog`) moves its drawn pointer by it too.
+pub(crate) fn pointer_motion(sticks: [[f32; 2]; 2], elapsed: f32) -> [f32; 2] {
+    let elapsed = elapsed.min(LONGEST_STEP);
+    [0, 1].map(|axis| (0..2).map(|stick| curve(sticks[stick][axis]) * SPEEDS[stick] * elapsed).sum())
+}
+
 /// Moves the pointer for the time since the last call.
 pub fn advance(cpu: &mut Cpu) {
     let pad = &mut cpu.host.pad;
     let now = Instant::now();
-    let elapsed = (now - pad.last).as_secs_f32().min(LONGEST_STEP);
+    let elapsed = (now - pad.last).as_secs_f32();
     pad.last = now;
     let mut whole = [0i32; 2];
+    let wanted = pointer_motion(pad.sticks, elapsed);
     for axis in 0..2 {
-        let wanted: f32 = (0..2).map(|stick| curve(pad.sticks[stick][axis]) * SPEEDS[stick] * elapsed).sum();
-        let total = pad.leftover[axis] + wanted;
+        let total = pad.leftover[axis] + wanted[axis];
         whole[axis] = total.trunc() as i32;
         pad.leftover[axis] = total.fract();
     }
@@ -139,17 +150,39 @@ pub fn set_button(cpu: &mut Cpu, button: u8, down: bool) {
     if let Some((message, flag)) = click {
         let pad = &mut cpu.host.pad;
         pad.held = if down { pad.held | flag } else { pad.held & !flag };
+        pad.clicked = true;
         let held = video::held_keys(cpu);
         cpu.host.post((message, held, position));
         return;
     }
-    let key = match button {
-        BUTTON_START => KEY_ESCAPE,
-        BUTTON_DPAD_UP => KEY_UP,
-        BUTTON_DPAD_DOWN => KEY_DOWN,
-        BUTTON_DPAD_LEFT => KEY_LEFT,
-        BUTTON_DPAD_RIGHT => KEY_RIGHT,
-        _ => return,
-    };
+    let Some(key) = button_key(button) else { return };
     cpu.host.post((if down { WM_KEYDOWN } else { WM_KEYUP }, key, 0));
+}
+
+/// The key a controller button presses, as a Windows virtual key.
+fn button_key(button: u8) -> Option<u32> {
+    match button {
+        BUTTON_START => Some(KEY_ESCAPE),
+        BUTTON_DPAD_UP => Some(KEY_UP),
+        BUTTON_DPAD_DOWN => Some(KEY_DOWN),
+        BUTTON_DPAD_LEFT => Some(KEY_LEFT),
+        BUTTON_DPAD_RIGHT => Some(KEY_RIGHT),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sticks_move_the_pointer_by_their_tilt_and_the_time() {
+        // At rest, or within the dead zone, nothing moves.
+        assert_eq!(pointer_motion([[0.1, -0.1], [0.0, 0.0]], 0.05), [0.0, 0.0]);
+        // The left stick fully right and down for 50 ms: 21 pixels each way.
+        let [dx, dy] = pointer_motion([[1.0, 1.0], [0.0, 0.0]], 0.05);
+        assert!((dx - 21.0).abs() < 0.01 && (dy - 21.0).abs() < 0.01);
+        // A stall doesn't throw the pointer across the screen.
+        assert_eq!(pointer_motion([[-1.0, 0.0], [0.0, 0.0]], 5.0), pointer_motion([[-1.0, 0.0], [0.0, 0.0]], 0.1));
+    }
 }

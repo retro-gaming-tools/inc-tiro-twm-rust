@@ -527,6 +527,10 @@ fn buffer_clear(cpu: &mut Cpu) -> u32 {
 fn buffer_swap(cpu: &mut Cpu) -> u32 {
     if let Some(glide) = cpu.host.glide.as_mut() {
         glide.flush();
+        // The finished picture, with its anti-aliasing, is what the window shows.
+        if let Some(gpu) = glide.gpu.as_mut() {
+            gpu.resolve(glide.back);
+        }
         glide.back = 1 - glide.back;
         if glide.drew_3d {
             glide.scene = None;
@@ -557,6 +561,22 @@ fn window_open(cpu: &mut Cpu) -> u32 {
     }
     cpu.host.glide = Some(glide);
     1
+}
+
+/// The anti-aliasing hotkey: the next level (off, 2x, 4x, 8x, as far as the card goes). Returns
+/// the level now and the most the card offers, or `None` when the card doesn't draw Glide.
+pub fn step_msaa(cpu: &mut Cpu) -> Option<(i32, i32)> {
+    let glide = cpu.host.glide.as_mut()?;
+    glide.gpu.as_ref()?;
+    let most = recomp_msaa::card().map_or(1, |card| card.most());
+    glide.flush();
+    let gpu = glide.gpu.as_mut()?;
+    let wanted = recomp_msaa::next(gpu.samples, most);
+    if wanted != gpu.samples {
+        gpu.set_samples(wanted);
+        eprintln!("anti-aliasing {wanted}x (changed in the game, the card offers {most}x)");
+    }
+    Some((gpu.samples, most))
 }
 
 /// The picture most recently swapped to the front, as 0xRRGGBB values, when

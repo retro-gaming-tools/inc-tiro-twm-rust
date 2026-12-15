@@ -23,7 +23,7 @@
 //! The values are in this order so that a `settings.ini` from when this was
 //! an On/Off row ("Smooth frame pacing", `mod.frame_limiter=1`) reads as 30.
 //!
-//! launcher-choice: Frame rate = Original | *30 | 60
+//! launcher-choice: graphics: Frame rate = Original | *30 | 60
 
 use crate::code::*;
 use recomp_runtime::{host, Cpu};

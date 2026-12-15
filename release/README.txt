@@ -1,4 +1,4 @@
-Incubation Recompiled 0.5-beta
+Incubation Recompiled 0.8-beta
 ==============================
 
 A native Windows and Linux version of Battle Isle: Incubation (Blue Byte, 1997).
@@ -28,7 +28,9 @@ What you need
 -------------
 - Battle Isle: Incubation from GOG (the main menu shows version 1.52e,
   or 1.52d with German texts: the letter is the language).
-  Other versions are not supported yet. No game data is included in this download.
+  Other versions are not supported yet; a release with the same program code,
+  such as a translated one, starts with a warning. No game data is included in
+  this download.
 - A 64-bit Windows or Linux PC. The 3D view is drawn by the graphics card if
   it has OpenGL 3.3, and otherwise on the CPU, where a reasonably fast CPU
   matters.
@@ -41,6 +43,8 @@ Installation
    your game folder in the launcher, or drop the folder onto its window.
 
 Your settings are saved in incubation-rust.settings.ini beside the program.
+If something goes wrong, incubation-rust.log beside it says what happened;
+please attach it to a bug report.
 
 Windows may warn that the program is from an unknown publisher, because it is
 not code-signed. Choose "More info", then "Run anyway".
@@ -79,24 +83,31 @@ Features
   the CPU where there is none), at higher resolutions than the original. No
   3dfx card or Glide wrapper needed. The original software renderer is still
   available.
-- A launcher for the game folder, resolution, window or fullscreen, renderer
-  and options. It checks that your game files are the right version.
+- Anti-aliasing (2x to 8x) for smoother 3D edges, in the launcher or with F6.
+- A launcher for the game folder, resolution, anti-aliasing, window or
+  fullscreen, renderer, options and hotkeys. It checks that your game files
+  are the right version.
 - The Wilderness Missions add-on, which you start from the launcher.
 - English or German texts, chosen in the launcher. A fan patch adds German
   speech.
 - CD music and cutscene soundtracks, from the Ogg files of the GOG version.
   The music volume button in the options works.
-- Even frame pacing with vsync.
+- Even frame pacing, VSync on or off (F7), and a frame rate of 30, 60 or the
+  original's (F9).
 - An optional question before "Give up!", which the original runs at once on
   Escape.
-- A frame-time display on F10 or RB.
+- A frame counter on F10 or RB.
+- F11 switches between fullscreen and a window. The port's keys can be moved
+  or turned off on the launcher's Hotkeys tab.
 
 Controls
 --------
 Mouse and keyboard as in the original. A controller works as a mouse:
 - Left stick: move the pointer. Right stick: move it slowly.
 - A or right trigger: left click. B or left trigger: right click.
-- Start: Escape. D-pad: arrow keys. RB: frame-time display.
+- Start: Escape. D-pad: arrow keys. RB: frame counter.
+- To save, press A on a slot in the save window, then A on it again. A new
+  save is named "Save" and its number; a name of your own needs the keyboard.
 
 Status
 ------

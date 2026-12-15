@@ -20,12 +20,12 @@ impl Player {
         let _ = std::fs::remove_dir_all(&root);
         let beside = root.join("program");
         std::fs::create_dir_all(&beside).unwrap();
-        TEST_PROGRAM_FOLDER.with(|folder| *folder.borrow_mut() = Some(beside.clone()));
+        recomp_host::settings::set_program_folder_for_tests(Some(beside.clone()));
         let modules: Vec<loader::Module> = FILES
             .iter()
             .map(|(file, contents)| {
                 let sha256: String = Sha256::digest(contents.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
-                loader::Module { file, base: 0, sha256: Box::leak(sha256.into_boxed_str()), name: "Test release" }
+                loader::Module { file, base: 0, sha256: Box::leak(sha256.into_boxed_str()), code: "", pointers: "", name: "Test release" }
             })
             .collect();
         let game = Game {
@@ -102,6 +102,7 @@ impl Player {
             vsync: true,
             processor: false,
             anisotropy: loader::DEFAULT_ANISOTROPY,
+            msaa: 1,
             xdg: false,
             skip_launcher: false,
             switches: Vec::new(),

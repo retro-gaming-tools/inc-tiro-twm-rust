@@ -6,13 +6,13 @@ mod mods;
 use recomp_runtime::{loader, GuestFn};
 
 static MODULES: &[loader::Module] = &[
-    loader::Module { file: "Incubation.exe", base: 0x400000, sha256: "b07aa2478fbfaf252a585cff180d03b468d5141e0fdb5606bd09f0891024fcc9", name: "GOG release 1.52e" },
-    loader::Module { file: "NewToolsR.dll", base: 0x11000000, sha256: "8b0b27626bc26e54742ab41deef740772fc935286f83c3cfbd960d1a8035432d", name: "" },
-    loader::Module { file: "MSVCRT.DLL", base: 0x12000000, sha256: "3a4cb4631f9ecd6f3f6013bc0459fca2e305a0ad00dbf34cb46e6f52d96d9d62", name: "" },
-    loader::Module { file: "msvcirt.dll", base: 0x13000000, sha256: "e95f8644a520dd35808a0f3b08de270bf18f82d9f60327314d23c0c2acb27c54", name: "" },
-    loader::Module { file: "ENGWLIB.DLL", base: 0x14000000, sha256: "df3849404142510b050f0b458300300ec108cadeae865ef3fd8e66de559cd120", name: "" },
-    loader::Module { file: "ENG3DFX.DLL", base: 0x15000000, sha256: "e0109d27e034c3e617c6322e19e8fa3665c2bc0e9914732833dceb308d20f016", name: "" },
-    loader::Module { file: "Eng3d.dll", base: 0x16000000, sha256: "0bd5bd242a4a22fde5b61da55b5ba373cf5ab5fe9079a3c36804dc1b9a722b83", name: "" },
+    loader::Module { file: "Incubation.exe", base: 0x400000, sha256: "b07aa2478fbfaf252a585cff180d03b468d5141e0fdb5606bd09f0891024fcc9", code: "ca7f9363075f0006993b1cdf3183f918de53cb948536afa81a42783b34e738d0", pointers: "c8f47596d548176ccf2758f5bd254737b8ad0aae406d3d37ced576784f7bf3c3", name: "GOG release 1.52e" },
+    loader::Module { file: "NewToolsR.dll", base: 0x11000000, sha256: "8b0b27626bc26e54742ab41deef740772fc935286f83c3cfbd960d1a8035432d", code: "f718077e82ac045b38186285fffe7eb24ee4e4f43dc89442735a33b167d32695", pointers: "3f9ffedbe92f1b89f21fada6320699589ba8fad310f4f8e2d01ec921119c02f3", name: "" },
+    loader::Module { file: "MSVCRT.DLL", base: 0x12000000, sha256: "3a4cb4631f9ecd6f3f6013bc0459fca2e305a0ad00dbf34cb46e6f52d96d9d62", code: "3816275b14fb0e00c8508f3dfbc32401d29afc785b93b62f497cf65d2ef7f02f", pointers: "73afeb74f8ba47ab6a5bad491b1c77fd3d61fe094260df41583e4d035ecc2e24", name: "" },
+    loader::Module { file: "msvcirt.dll", base: 0x13000000, sha256: "e95f8644a520dd35808a0f3b08de270bf18f82d9f60327314d23c0c2acb27c54", code: "dc4e06a2d618f8ef8521e536c290786f4210c6a6f384b50be6427cf08080b8f6", pointers: "77067cb1f4548b3140a515dc6c260963dd5d5a097e40b91a5f5b85e25902ed15", name: "" },
+    loader::Module { file: "ENGWLIB.DLL", base: 0x14000000, sha256: "df3849404142510b050f0b458300300ec108cadeae865ef3fd8e66de559cd120", code: "f32fc5c38875ed4e3ce65db9258534abdcd5685d98c8141e9b02f6baa6009198", pointers: "3cd920785a327f1937d85cc47b5c19892d9698fc297a77aaaa9b4734e0502556", name: "" },
+    loader::Module { file: "ENG3DFX.DLL", base: 0x15000000, sha256: "e0109d27e034c3e617c6322e19e8fa3665c2bc0e9914732833dceb308d20f016", code: "e510de64e0cd67aceb6a73d4d59a51854b28b8a3706fc21225e4b976d3fe2f64", pointers: "2efa445a0187d246db47d04b219d82a9eacb5680172f511aedb8d168adbf4ba6", name: "" },
+    loader::Module { file: "Eng3d.dll", base: 0x16000000, sha256: "0bd5bd242a4a22fde5b61da55b5ba373cf5ab5fe9079a3c36804dc1b9a722b83", code: "de08ec09fff903d6fa945f5255662f56e93f4e18c54a32cc89c9ebb78208256b", pointers: "09444aea880b9ed16957b5bcdf8fe7aa8c1ecbfe51fc93d4f9ebd6d3e1d92728", name: "" },
 ];
 
 static TABLE: &[(u32, GuestFn)] = &[
@@ -9525,7 +9525,7 @@ static GAME: loader::Game = loader::Game {
     switches: &[("--addon", 0x400ff0, "Wilderness Missions")],
     renderers: &[("-3dfx", "Glide"), ("-directx", "Software")],
     languages: &[("-english", "English"), ("-german", "German")],
-    mods: &[loader::ModRow { file: "frame_limiter", label: "Frame rate", values: &["Original", "30", "60"], default: 1, advanced: false }, loader::ModRow { file: "give_up", label: "Ask before giving up", values: &["Off", "On"], default: 1, advanced: false }],
+    mods: &[loader::ModRow { file: "frame_limiter", label: "graphics: Frame rate", values: &["Original", "30", "60"], default: 1, advanced: false }, loader::ModRow { file: "give_up", label: "Ask before giving up", values: &["Off", "On"], default: 1, advanced: false }],
     checks: &[mods::language_check::english_texts],
     modules: MODULES,
     table: TABLE,

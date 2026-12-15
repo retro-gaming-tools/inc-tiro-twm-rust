@@ -11,8 +11,6 @@ use std::collections::HashMap;
 const STACK_TOP: u32 = 0x7000_0000;
 const STACK_SIZE: u32 = 0x0040_0000;
 const THREAD_BLOCK: u32 = 0x7ffd_0000;
-/// Rust frames stand in for the guest's calls, so the host stack has to be deep.
-const HOST_STACK: usize = 512 * 1024 * 1024;
 
 /// DLLs Windows would start before the program, dependencies first. The others
 /// wait for LoadLibrary.
@@ -22,6 +20,10 @@ pub struct Module {
     pub file: &'static str,
     pub base: u32,
     pub sha256: &'static str,
+    /// `pe::Image::fingerprint` of that file: its code, and the places in its
+    /// data that name places in the code.
+    pub code: &'static str,
+    pub pointers: &'static str,
     /// The version players know the game by, from `recompVersionNames`, such
     /// as `GOG release 1.52e`, on the program's module. The launcher shows it.
     pub name: &'static str,
@@ -33,18 +35,61 @@ pub(crate) fn version_in(game: &Game) -> Option<&'static str> {
     Some(game.modules.first()?.name).filter(|name| !name.is_empty())
 }
 
-/// Writes a checked file's hash to `recomp.log`, so a player's log says which
-/// version they have even when it isn't a supported one. Once per file and
-/// contents, since the launcher checks again whenever the folder changes.
-fn log_hash(module: &Module, place: &str, size: usize, found: &str) {
-    static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let key = format!("{place} {found}");
-    let mut logged = LOGGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !logged.contains(&key) {
-        let verdict = if found == module.sha256 { "supported" } else { "different version" };
-        crate::runlog::line(&format!("checked {} ({place}): {size} bytes, sha256 {found}, {verdict}", module.file));
-        logged.push(key);
+/// Larger than any program of the game: nothing bigger is read as one.
+const LARGEST_PROGRAM: usize = 16 << 20;
+
+/// How a file stands to a module's translated code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fit {
+    /// The release translated.
+    Supported,
+    /// Another release, such as a translation, whose code and every address of
+    /// it in its data are the translated one's: the code fits it, and its data
+    /// comes from the player's file. Nobody tried it.
+    Untested,
+    /// Not a file the code fits, and why, for the log.
+    Different(&'static str),
+}
+
+/// How the file with these contents and this SHA-256 stands to the module.
+fn fit(module: &Module, data: &[u8], found: &str) -> Fit {
+    if found == module.sha256 {
+        return Fit::Supported;
     }
+    let image = (data.len() <= LARGEST_PROGRAM).then(|| pe::Image::parse(data)).flatten();
+    let Some(mut image) = image else { return Fit::Different("not a program this can read") };
+    image.rebase(module.base);
+    let (code, pointers) = image.fingerprint();
+    if code != module.code {
+        Fit::Different("its code differs")
+    } else if pointers != module.pointers {
+        Fit::Different("its data names other places in the code")
+    } else {
+        Fit::Untested
+    }
+}
+
+/// Checks a file against a module, and writes its hash and the verdict to
+/// `recomp.log`, so a player's log says which version they have even when it
+/// isn't a supported one. Once per file and contents, since the launcher
+/// checks again whenever the folder changes.
+fn checked_file(module: &Module, place: &str, data: &[u8]) -> Fit {
+    static LOGGED: std::sync::Mutex<Vec<(String, Fit)>> = std::sync::Mutex::new(Vec::new());
+    let found: String = Sha256::digest(data).iter().map(|byte| format!("{byte:02x}")).collect();
+    let key = format!("{} {} {place} {found}", module.file, module.sha256);
+    let mut logged = LOGGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(&(_, verdict)) = logged.iter().find(|(known, _)| *known == key) {
+        return verdict;
+    }
+    let verdict = fit(module, data, &found);
+    let words = match verdict {
+        Fit::Supported => "supported".to_string(),
+        Fit::Untested => "an untested release with the supported one's code".to_string(),
+        Fit::Different(why) => format!("different version: {why}"),
+    };
+    crate::runlog::line(&format!("checked {} ({place}): {} bytes, sha256 {found}, {words}", module.file, data.len()));
+    logged.push((key, verdict));
+    verdict
 }
 
 /// Where the game's files sit on a disc: the folder holding the program, with
@@ -69,22 +114,37 @@ fn image_root(game: &Game, files: &[host::disc::Entry]) -> Option<String> {
 /// Checks a disc image as `check_files` checks a folder, with a reason short
 /// enough for the launcher. Gives where on the disc the game is.
 pub(crate) fn check_image(game: &Game, image: &std::path::Path) -> Result<String, String> {
+    image_fit(game, image).map(|(root, _)| root)
+}
+
+/// `check_image`, also telling whether the disc holds a release nobody tried.
+fn image_fit(game: &Game, image: &std::path::Path) -> Result<(String, bool), String> {
     let mut disc = host::disc::Disc::open(image).map_err(|_| "Not a disc image this can read".to_string())?;
     let files = disc.files();
     // The count tells a disc of something else from an image that couldn't be
     // read: that one has no files at all.
     let root = image_root(game, &files).ok_or_else(|| format!("Not this game's disc ({} files)", files.len()))?;
+    let mut untested = false;
     for module in game.modules {
         let place = format!("{root}{}", module.file);
         let entry = files.iter().find(|entry| entry.path.eq_ignore_ascii_case(&place)).ok_or_else(|| format!("Not on the disc: {}", module.file))?;
         let data = disc.read(entry).map_err(|_| "The disc image is damaged".to_string())?;
-        let found: String = Sha256::digest(&data).iter().map(|byte| format!("{byte:02x}")).collect();
-        log_hash(module, &format!("{} : {place}", image.display()), data.len(), &found);
-        if found != module.sha256 {
-            return Err("This disc is a different version".to_string());
+        match checked_file(module, &format!("{} : {place}", image.display()), &data) {
+            Fit::Supported => {}
+            Fit::Untested => untested = true,
+            Fit::Different(_) => return Err("This disc is a different version".to_string()),
         }
     }
-    Ok(root)
+    Ok((root, untested))
+}
+
+/// Whether a folder or disc image passes its check with a release nobody tried.
+pub(crate) fn untested_in(game: &Game, place: &str) -> bool {
+    let path = std::path::Path::new(place);
+    match host::disc::is_image(path) {
+        true => image_fit(game, path).is_ok_and(|(_, untested)| untested),
+        false => folder_fit(game, place) == Ok(true),
+    }
 }
 
 /// The game folder's name that every port knows: where earlier builds unpacked discs,
@@ -278,6 +338,8 @@ fn report_crashes(title: &'static str) {
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
+mod fit_tests;
+#[cfg(test)]
 mod folder_tests;
 
 /// Without a path, the game folder is `<program>-game` or `game` here or beside the
@@ -298,23 +360,29 @@ pub(crate) fn default_folder(game: &Game) -> String {
 
 /// Checks the files the code was recompiled from, before anything starts.
 pub(crate) fn check_files(game: &Game, folder: &str) -> Result<(), String> {
+    folder_fit(game, folder).map(|_| ())
+}
+
+/// `check_files`, telling whether the folder holds a release nobody tried.
+fn folder_fit(game: &Game, folder: &str) -> Result<bool, String> {
     let mut missing = Vec::new();
     let mut different = Vec::new();
+    let mut untested = false;
     for module in game.modules {
         match find_file(folder, module.file) {
             None => missing.push(module.file),
             Some(path) => {
                 let file = std::fs::read(&path).unwrap_or_default();
-                let found: String = Sha256::digest(&file).iter().map(|byte| format!("{byte:02x}")).collect();
-                log_hash(module, &path.display().to_string(), file.len(), &found);
-                if found != module.sha256 {
-                    different.push(module.file);
+                match checked_file(module, &path.display().to_string(), &file) {
+                    Fit::Supported => {}
+                    Fit::Untested => untested = true,
+                    Fit::Different(_) => different.push(module.file),
                 }
             }
         }
     }
     if missing.is_empty() && different.is_empty() {
-        return Ok(());
+        return Ok(untested);
     }
     let absolute = std::fs::canonicalize(folder).map_or(folder.to_string(), |path| path.display().to_string());
     let mut text = format!("{} can't start, because of the files in this folder:\n{absolute}\n", game.title);
@@ -401,6 +469,13 @@ fn start(game: &'static Game, folder: String, switches: Vec<bool>, mods: Vec<usi
         hits: HashMap::new(),
         error_function: None,
     };
+    crate::sys::protect_null_page(cpu.memory);
+    println!(
+        "memory: guest {:p} to {:p}, the game thread's host heap at {:p}",
+        cpu.memory,
+        cpu.memory.wrapping_add(1 << 32),
+        &*cpu.host as *const host::State
+    );
     let errors = cpu.host.script.steps.front().and_then(|step| step.strip_prefix("errors:").map(str::to_string));
     if let Some(address) = errors {
         cpu.host.script.steps.pop_front();
@@ -502,7 +577,7 @@ pub struct Settings {
     /// How many times 640x480 3D is drawn at, from 1 to 6.
     pub scale: u32,
     pub fullscreen: bool,
-    /// Whether each picture waits for the display's refresh, so none is torn.
+    /// Whether each picture waits for the display's refresh, so none is torn. Off by default.
     pub vsync: bool,
     /// Whether Glide is drawn by the processor, only as `--drawing=processor` asks: the
     /// launcher has no choice of it and none is saved, so the graphics card draws wherever
@@ -510,6 +585,10 @@ pub struct Settings {
     pub processor: bool,
     /// Anisotropic filtering on the graphics card: 1 (off), 2, 4, 8 or 16.
     pub anisotropy: u32,
+    /// Anti-aliasing of Glide on the graphics card, samples per pixel: 1 (off, the default), 2, 4
+    /// or 8 (`recomp_msaa`). The launcher's *Anti-aliasing* row, `--msaa=N`, or the hotkey's last
+    /// choice.
+    pub msaa: i32,
     /// Whether settings, `recomp.log` and unpacked discs go to the XDG folders (Linux).
     pub xdg: bool,
     /// Whether later starts go straight into the game, past the launcher.
@@ -594,7 +673,7 @@ pub fn anisotropy_step(wanted: u32) -> u32 {
 /// Reads `[folder] [--scale=N] [--fullscreen] [--vsync=on|off] [--drawing=processor|card] [--renderer=NAME] [--language=NAME]
 /// [--mod-off=NAME] [--mod-on=NAME] [--mod=NAME:VALUE] [--play] [game switches]`. `--mod-off` picks a row's
 /// first value and `--mod-on` its second; `--mod=` takes a value's name or number.
-fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
+pub(crate) fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
     let has = |wanted: &str| arguments.iter().any(|argument| argument.eq_ignore_ascii_case(wanted));
     let scale = arguments.iter().find_map(|argument| argument.strip_prefix("--scale=")?.parse().ok());
     let scale = scale.or_else(|| std::env::var("RECOMP_SCALE").ok()?.parse().ok());
@@ -602,9 +681,12 @@ fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
         folder: arguments.iter().find(|argument| !argument.starts_with("--")).cloned().unwrap_or_else(|| default_folder(game)),
         scale: scale.unwrap_or(DEFAULT_SCALE).clamp(1, 6),
         fullscreen: has("--fullscreen"),
-        vsync: !has("--vsync=off"),
+        // Off unless asked or saved (user, 2026-12-11, with the launcher's VSync row). Every
+        // earlier save wrote `vsync=1`, so those players keep On.
+        vsync: has("--vsync=on"),
         processor: has("--drawing=processor"),
         anisotropy: arguments.iter().find_map(|argument| argument.strip_prefix("--anisotropy=")?.parse().ok()).map_or(DEFAULT_ANISOTROPY, anisotropy_step),
+        msaa: recomp_msaa::from_arguments(arguments).unwrap_or(1),
         xdg: host::launcher::xdg_on(),
         skip_launcher: false,
         switches: game.switches.iter().map(|(name, _, _)| has(name)).collect(),
@@ -669,6 +751,10 @@ pub fn run(game: &'static Game) {
     if std::env::var_os("RECOMP_ANISOTROPY").is_none() {
         std::env::set_var("RECOMP_ANISOTROPY", settings.anisotropy.to_string());
     }
+    // The player's own RECOMP_MSAA wins, as it does for tests.
+    if std::env::var_os("RECOMP_MSAA").is_none() {
+        std::env::set_var("RECOMP_MSAA", settings.msaa.to_string());
+    }
     // The player's own RECOMP_GLIDE wins, as it does for tests.
     if settings.processor && std::env::var_os("RECOMP_GLIDE").is_none() {
         std::env::set_var("RECOMP_GLIDE", "cpu");
@@ -713,8 +799,9 @@ pub fn run(game: &'static Game) {
         host::video::show_error(game.title, &text);
         std::process::exit(1);
     }
-    let thread = std::thread::Builder::new().stack_size(HOST_STACK).spawn(move || start(game, folder, switches, mods, command));
-    if thread.expect("couldn't start the game's thread").join().is_err() {
+    // On its own thread with a deep stack, or on macOS on this, the main one,
+    // which SDL's Cocoa window needs (the linker gives it the same stack).
+    if !recomp_host::platform::run_game(move || start(game, folder, switches, mods, command)) {
         std::process::exit(1);
     }
 }

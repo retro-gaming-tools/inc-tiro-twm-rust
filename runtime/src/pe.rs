@@ -29,6 +29,9 @@ pub struct Image {
     pub imports: Vec<Import>,
     /// Addresses named by base relocations, whose contents are pointers.
     pub relocated: Vec<u32>,
+    /// The program's resources, its first address and the one past its last,
+    /// or both 0.
+    pub resources: (u32, u32),
 }
 
 fn u16_at(data: &[u8], offset: usize) -> Option<u32> {
@@ -96,6 +99,10 @@ impl Image {
             exports: Vec::new(),
             imports: Vec::new(),
             relocated: Vec::new(),
+            resources: match directory(2)? {
+                (_, 0) => (0, 0),
+                (rva, size) => (base.wrapping_add(rva), base.wrapping_add(rva).wrapping_add(size)),
+            },
         };
         image.read_exports(directory(0)?);
         image.read_imports(directory(1)?);
@@ -198,6 +205,73 @@ impl Image {
             section.start = moved(section.start);
             section.end = moved(section.end);
         }
+        if self.resources != (0, 0) {
+            self.resources = (moved(self.resources.0), moved(self.resources.1));
+        }
+    }
+
+    /// Two SHA-256 values of what translated code depends on in a program, as
+    /// hex digits: of its code (with the entry, imports and exports that name
+    /// places), and of every place in its data that holds an address in that
+    /// code. Another release with both the same, such as a translation, runs
+    /// the same translation on its own data.
+    ///
+    /// Where a program says which of its words are pointers (relocations),
+    /// those are the places. A program without them is searched at every
+    /// byte, as the recompiler searches it, outside its resources, whose texts
+    /// differ between languages.
+    pub fn fingerprint(&self) -> (String, String) {
+        use sha2::{Digest, Sha256};
+        fn word(hash: &mut Sha256, value: u32) {
+            hash.update(value.to_le_bytes());
+        }
+        fn text(hash: &mut Sha256, value: &str) {
+            word(hash, value.len() as u32);
+            hash.update(value.as_bytes());
+        }
+        fn hex(hash: Sha256) -> String {
+            hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+        let mut code = Sha256::new();
+        word(&mut code, self.entry);
+        for section in self.sections.iter().filter(|s| s.executable) {
+            word(&mut code, section.start);
+            word(&mut code, section.end);
+            let from = (section.start.wrapping_sub(self.base) as usize).min(self.memory.len());
+            let to = (section.end.wrapping_sub(self.base) as usize).clamp(from, self.memory.len());
+            code.update(&self.memory[from..to]);
+        }
+        word(&mut code, self.imports.len() as u32);
+        for import in &self.imports {
+            word(&mut code, import.slot);
+            text(&mut code, &import.dll);
+            text(&mut code, import.name.as_deref().unwrap_or(""));
+            word(&mut code, import.ordinal);
+        }
+        for export in &self.exports {
+            word(&mut code, export.address);
+            text(&mut code, export.name.as_deref().unwrap_or(""));
+            word(&mut code, export.ordinal);
+        }
+        let mut pointers = Sha256::new();
+        let mut note = |place: u32| {
+            if let Some(value) = self.u32_at(place).filter(|&value| self.is_code(value)) {
+                word(&mut pointers, place);
+                word(&mut pointers, value);
+            }
+        };
+        if self.relocated.is_empty() {
+            for section in self.sections.iter().filter(|s| !s.executable) {
+                for place in section.start..section.end.saturating_sub(3) {
+                    if !(self.resources.0..self.resources.1).contains(&place) {
+                        note(place);
+                    }
+                }
+            }
+        } else {
+            self.relocated.iter().filter(|&&place| !self.is_code(place)).for_each(|&place| note(place));
+        }
+        (hex(code), hex(pointers))
     }
 
     pub fn is_code(&self, address: u32) -> bool {

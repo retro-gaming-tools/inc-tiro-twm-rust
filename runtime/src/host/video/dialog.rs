@@ -4,9 +4,10 @@
 //! mod that asks is waiting for the answer.
 //!
 //! The no button, on the right, is selected when it opens, so a stray press
-//! keeps the game as it was. Left and right, Tab, the d-pad or the left stick
-//! choose; Enter, Space or A answers with the selected button; Escape, B or
-//! Start means no; the mouse selects by hovering and answers with a click.
+//! keeps the game as it was. Left and right, Tab or the d-pad choose; Enter,
+//! Space or A answers with the selected button; Escape, B or Start means no.
+//! A pointer drawn where the game's was moves with the mouse and the sticks,
+//! as the game's does; it selects by hovering and answers with a click.
 //!
 //! Everything answers on release, and only for a press made in the dialog, so
 //! no half of a click or key reaches the game. Releases of keys and buttons
@@ -29,8 +30,6 @@ const LINE: f32 = 12.0;
 const BUTTON_WIDTH: f32 = 160.0;
 const BUTTON_HEIGHT: f32 = 32.0;
 const BUTTON_GAP: f32 = 40.0;
-const STICK_PRESS: f32 = 0.5;
-const STICK_RELEASE: f32 = 0.3;
 const YES: usize = 0;
 const NO: usize = 1;
 
@@ -218,6 +217,23 @@ fn button_at(layout: &Layout, x: f32, y: f32) -> Option<usize> {
     layout.buttons.iter().position(|rect| inside(rect, x, y))
 }
 
+/// The drawn pointer moved by the mouse's movement, in game pixels, kept on
+/// the 640x480 picture as the game keeps its own.
+fn moved(at: (f32, f32), dx: f32, dy: f32) -> (f32, f32) {
+    ((at.0 + dx).clamp(0.0, 639.99), (at.1 + dy).clamp(0.0, 479.99))
+}
+
+/// The drawn pointer moved by the sticks for `elapsed` seconds, at the game's
+/// own speeds, and the answer it comes onto chosen.
+fn follow_sticks(layout: &Layout, at: (f32, f32), sticks: [[f32; 2]; 2], elapsed: f32, selected: usize) -> ((f32, f32), usize) {
+    let [dx, dy] = gamepad::pointer_motion(sticks, elapsed);
+    if (dx, dy) == (0.0, 0.0) {
+        return (at, selected);
+    }
+    let at = moved(at, dx, dy);
+    (at, button_at(layout, at.0, at.1).unwrap_or(selected))
+}
+
 impl Video {
     /// Draws text with its top left at `x`, `top`, its body in `body`.
     fn draw_text(&self, face: Face, x: f32, top: f32, text: &str, body: [u8; 3]) {
@@ -258,7 +274,7 @@ impl Video {
         }
     }
 
-    fn draw_dialog(&self, layout: &Layout, labels: &[&str; 2], selected: usize, fonts: Option<&DialogFonts>, frame: Option<Pointer>) {
+    fn draw_dialog(&self, layout: &Layout, labels: &[&str; 2], selected: usize, fonts: Option<&DialogFonts>, frame: Option<Pointer>, pointer: Option<(f32, f32)>) {
         let [title_face, text_face, button_face] = faces(fonts);
         unsafe {
             let r = self.renderer;
@@ -333,9 +349,32 @@ impl Video {
                 let (text_x, text_y) = (rect[0] + (rect[2] - button_face.width(label)) / 2.0, rect[1] + (rect[3] - button_face.height()) / 2.0);
                 self.draw_text(button_face, text_x.floor(), text_y.floor(), label, label_colour);
             }
+            if let Some((x, y)) = pointer {
+                self.draw_pointer(x, y);
+            }
             (self.set_blend)(r, BLEND_NONE);
             if self.gl.is_none() {
                 (self.render_present)(r);
+            }
+        }
+    }
+
+    /// A small white arrow with a dark edge, its tip at `x`, `y`: the game
+    /// hides the system's pointer and draws its own, which stops with it.
+    fn draw_pointer(&self, x: f32, y: f32) {
+        const ROWS: usize = 12;
+        unsafe {
+            let r = self.renderer;
+            for (colour, grow) in [((0u8, 0u8, 0u8), 1.0f32), ((255, 255, 255), 0.0)] {
+                (self.set_color)(r, colour.0, colour.1, colour.2, 255);
+                for row in 0..ROWS {
+                    // The arrow widens a pixel a row, to 9, and its last rows
+                    // narrow into the tail.
+                    let width = if row < 9 { row as f32 + 1.0 } else { 3.0 };
+                    let left = if row < 9 { 0.0 } else { (row - 7) as f32 };
+                    let rect = [x + left - grow, y + row as f32 - grow, width + 2.0 * grow, 1.0 + 2.0 * grow];
+                    (self.fill_rect)(r, rect.as_ptr());
+                }
             }
         }
     }
@@ -348,16 +387,21 @@ struct Held {
     keys: Vec<u32>,
     mouse: u32,
     pad: u32,
-    /// The left stick past the threshold, left or right, for one step a push.
-    stick: bool,
+}
+
+/// The game's pointer, as the drawn one starts: in the middle of its pixel.
+fn game_pointer(cpu: &Cpu) -> (f32, f32) {
+    let (x, y) = cpu.host.pointer;
+    (x as f32 + 0.5, y as f32 + 0.5)
 }
 
 /// Draws the question over the last frame and leaves it there, for scripted runs.
 pub(super) fn show_once(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) {
     let fonts = cpu.host.dialog_fonts.clone();
+    let pointer = game_pointer(cpu);
     let Some(video) = cpu.host.video.as_mut() else { return };
     let frame = video.frame_texture(fonts.as_deref());
-    video.draw_dialog(&layout(title, text, fonts.as_deref()), &[yes, no], NO, fonts.as_deref(), frame);
+    video.draw_dialog(&layout(title, text, fonts.as_deref()), &[yes, no], NO, fonts.as_deref(), frame, Some(pointer));
     if let Some(texture) = frame {
         unsafe { (video.destroy_texture)(texture) };
     }
@@ -377,12 +421,16 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
     let layout = layout(title, text, fonts.as_deref());
     let labels = [yes, no];
     let frame = video.frame_texture(fonts.as_deref());
-    unsafe {
-        // The game draws its own pointer and hides the system's.
-        (video.set_relative)(video.window, false);
-        (video.show_cursor)();
-    }
-    video.relative = false;
+    // The game hides the system's pointer and draws its own, which stops
+    // while the question shows. The box draws one in its place and moves it
+    // as the game moves its own: by the mouse's movement, with the mouse held
+    // in the window, and by the controller's sticks (user, 2026-12-15: the
+    // cursor didn't move with the controller; Extreme Assault's fix).
+    let mut pointer = game_pointer(cpu);
+    unsafe { (video.set_relative)(video.window, true) };
+    video.relative = true;
+    let mut sticks = cpu.host.pad.sticks;
+    let mut last = Instant::now();
     let mut selected = NO;
     let mut held = Held::default();
     // Events for the game once the dialog closes, and the axes' last values.
@@ -399,7 +447,8 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                     (video.open_gamepad)(event.u32_at(16));
                 },
                 EVENT_MOUSE_MOTION => {
-                    if let Some(index) = button_at(&layout, event.f32_at(28), event.f32_at(32)) {
+                    pointer = moved(pointer, event.f32_at(36), event.f32_at(40));
+                    if let Some(index) = button_at(&layout, pointer.0, pointer.1) {
                         selected = index;
                     }
                 }
@@ -407,7 +456,7 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                     let button = event.0[24];
                     held.mouse |= 1 << (button & 31);
                     if button == MOUSE_LEFT {
-                        mouse_on = button_at(&layout, event.f32_at(28), event.f32_at(32));
+                        mouse_on = button_at(&layout, pointer.0, pointer.1);
                         if let Some(index) = mouse_on {
                             selected = index;
                         }
@@ -422,7 +471,7 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                     }
                     held.mouse &= !bit;
                     if button == MOUSE_LEFT {
-                        let on = button_at(&layout, event.f32_at(28), event.f32_at(32));
+                        let on = button_at(&layout, pointer.0, pointer.1);
                         if on.is_some() && on == mouse_on {
                             break 'dialog on == Some(YES);
                         }
@@ -490,13 +539,9 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                 EVENT_GAMEPAD_AXIS => {
                     let axis = event.0[20] as usize;
                     let value = i16::from_le_bytes([event.0[24], event.0[25]]) as f32 / i16::MAX as f32;
-                    if axis == 0 {
-                        if !held.stick && value.abs() >= STICK_PRESS {
-                            held.stick = true;
-                            selected = if value < 0.0 { YES } else { NO };
-                        } else if held.stick && value.abs() < STICK_RELEASE {
-                            held.stick = false;
-                        }
+                    // The sticks move the pointer, below.
+                    if axis < 4 {
+                        sticks[axis / 2][axis % 2] = value;
                     }
                     if axis < AXES {
                         axes[axis] = Some(Event(event.0));
@@ -506,18 +551,22 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
                 _ => {}
             }
         }
-        video.draw_dialog(&layout, &labels, selected, fonts.as_deref(), frame);
+        let now = Instant::now();
+        (pointer, selected) = follow_sticks(&layout, pointer, sticks, (now - last).as_secs_f32(), selected);
+        last = now;
+        video.draw_dialog(&layout, &labels, selected, fonts.as_deref(), frame, Some(pointer));
         video.present_gl(Picture::Last, true);
         if !video.vsync {
             std::thread::sleep(REFRESH);
         }
     };
-    unsafe {
-        (video.hide_cursor)();
-        if let Some(texture) = frame {
-            (video.destroy_texture)(texture);
-        }
+    if let Some(texture) = frame {
+        unsafe { (video.destroy_texture)(texture) };
     }
+    // The game's pointer goes on from where the drawn one was, so it
+    // doesn't jump back; the game sees it at its next mouse message.
+    cpu.host.pointer = (pointer.0 as u32, pointer.1 as u32);
+    video.remainder = (0.0, 0.0);
     // The game's frame goes back on screen at its next swap or flip.
     video.shown_frame = None;
     cpu.host.video = Some(video);
@@ -530,6 +579,31 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stick_moves_the_pointer_onto_the_other_answer() {
+        // The give-up question, with the pointer on its first answer: holding
+        // the stick towards the second moves the pointer there and chooses it
+        // (user, 2026-12-15: the cursor didn't move with the controller).
+        let layout = layout("Give up?", "Do you really want to give up?", None);
+        let [yes, no] = layout.buttons;
+        let (mut at, mut selected) = ((yes[0] + yes[2] / 2.0, yes[1] + yes[3] / 2.0), YES);
+        let towards = [no[0] + no[2] / 2.0 - at.0, no[1] + no[3] / 2.0 - at.1];
+        let length = (towards[0] * towards[0] + towards[1] * towards[1]).sqrt();
+        let stick = [towards[0] / length, towards[1] / length];
+        for _ in 0..100 {
+            (at, selected) = follow_sticks(&layout, at, [stick, [0.0; 2]], 0.02, selected);
+            if selected == NO {
+                break;
+            }
+        }
+        assert_eq!(selected, NO);
+        assert_eq!(button_at(&layout, at.0, at.1), Some(NO));
+        // At rest the pointer stays.
+        assert_eq!(follow_sticks(&layout, at, [[0.0; 2]; 2], 0.02, NO), (at, NO));
+        // It stays on the picture.
+        assert_eq!(moved((630.5, 5.5), 50.0, -50.0), (639.99, 0.0));
+    }
 
     #[test]
     fn wraps_at_spaces_within_the_width() {

@@ -3,22 +3,22 @@
 //! Windows refuses it, and it's awkward in a Linux shell. Folders that an
 //! earlier build made with it stay in use while they're the only ones with
 //! anything in them, so that no settings, installs or saves are left behind.
-//! (The shared runtime, Drakan's and FAKK 2's each have this file: change them
-//! together.)
+//! (Until 2026-12-11 the shared runtime, Drakan and FAKK 2 each had this file
+//! and it was changed in all of them by hand; now it's here, for every runtime.)
 
 use std::path::{Path, PathBuf};
 
 /// A title as a folder's name has it: without the characters that a file name
 /// can't have everywhere.
-pub(crate) fn without_marks(title: &str) -> String {
+pub fn without_marks(title: &str) -> String {
     title.chars().filter(|character| !"<>:\"/\\|?*".contains(*character)).collect()
 }
 
 /// A game's XDG settings and data folders.
-type Folders = (PathBuf, PathBuf);
+pub type Folders = (PathBuf, PathBuf);
 
 /// `new`, unless of the two only `old`, an earlier build's, hold anything.
-pub(crate) fn in_use(new: Folders, old: Folders) -> Folders {
+pub fn in_use(new: Folders, old: Folders) -> Folders {
     let holds = |folder: &Path| std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some());
     let used = |folders: &Folders| holds(&folders.0) || holds(&folders.1);
     if used(&old) && !used(&new) {
@@ -30,7 +30,7 @@ pub(crate) fn in_use(new: Folders, old: Folders) -> Folders {
 
 /// The settings file to use: `path`, in SDL's folder for the title without its
 /// marks, unless only an earlier build's, under the full `title`, is there.
-pub(crate) fn settings_file_in_use(path: PathBuf, title: &str) -> PathBuf {
+pub fn settings_file_in_use(path: PathBuf, title: &str) -> PathBuf {
     let earlier = (|| Some(path.parent()?.with_file_name(title).join(path.file_name()?)))();
     match earlier {
         Some(earlier) if !path.exists() && earlier.exists() => earlier,

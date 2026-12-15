@@ -49,16 +49,27 @@ struct Module {
     file: String,
     base: u32,
     sha256: String,
+    /// `pe::Image::fingerprint` of the file: its code, and the places in its
+    /// data that name places in the code. The runtime takes another release
+    /// with both the same as untested.
+    fingerprint: (String, String),
     functions: Vec<u32>,
 }
 
-/// Embeds the icon in the Windows executable.
+/// Embeds the icon in the Windows executable, and gives macOS's main thread,
+/// where the game runs there, the stack the game's own thread has elsewhere
+/// (the host crate's `platform`, a build dependency).
 const BUILD_SCRIPT: &str = r#"use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=icon.rc");
     println!("cargo:rerun-if-changed=icon.ico");
-    if std::env::var("CARGO_CFG_TARGET_OS").unwrap() != "windows" {
+    let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    // macOS runs the game on the main thread, whose stack the linker sets.
+    for argument in recomp_host::platform::link_arguments(&target) {
+        println!("cargo:rustc-link-arg={argument}");
+    }
+    if target != "windows" {
         return;
     }
     let object = format!("{}/icon.o", std::env::var("OUT_DIR").unwrap());
@@ -116,7 +127,7 @@ fn write_crate(game: &str, info: &Info, modules: &[Module], chunks: &[String], m
     write_if_changed(&root.join("VERSION"), &format!("{version}\n"))?;
     let semver = cargo_version(version);
     let cargo = format!(
-        "[package]\nname = \"{game}-rust\"\nversion = \"{semver}\"\nedition = \"2021\"\n\n[dependencies]\nrecomp-runtime = {{ path = \"runtime\" }}\n\n[profile.release]\nopt-level = 2\ncodegen-units = 256\ndebug = false\npanic = \"unwind\"\n\n[profile.release.package.recomp-runtime]\nopt-level = 3\n"
+        "[package]\nname = \"{game}-rust\"\nversion = \"{semver}\"\nedition = \"2021\"\n\n[dependencies]\nrecomp-runtime = {{ path = \"runtime\" }}\n\n# `build.rs` takes the linker's arguments for macOS from it.\n[build-dependencies]\nrecomp-host = {{ path = \"host\" }}\n\n[profile.release]\nopt-level = 2\ncodegen-units = 256\ndebug = false\npanic = \"unwind\"\n\n[profile.release.package.recomp-runtime]\nopt-level = 3\n"
     );
     write_if_changed(&root.join("Cargo.toml"), &cargo)?;
     write_if_changed(&root.join(".gitignore"), &format!("target/\ndist/\n{game}-rust\ngame\n"))?;
@@ -133,7 +144,7 @@ fn write_crate(game: &str, info: &Info, modules: &[Module], chunks: &[String], m
 
     let mut main = String::from("#![windows_subsystem = \"windows\"]\n\nmod code;\nmod mods;\n\nuse recomp_runtime::{loader, GuestFn};\n\nstatic MODULES: &[loader::Module] = &[\n");
     for module in modules {
-        let _ = writeln!(main, "    loader::Module {{ file: \"{}\", base: {:#x}, sha256: \"{}\", name: {:?} }},", module.file, module.base, module.sha256, version_name(&module.file));
+        let _ = writeln!(main, "    loader::Module {{ file: \"{}\", base: {:#x}, sha256: \"{}\", code: \"{}\", pointers: \"{}\", name: {:?} }},", module.file, module.base, module.sha256, module.fingerprint.0, module.fingerprint.1, version_name(&module.file));
     }
     main.push_str("];\n\nstatic TABLE: &[(u32, GuestFn)] = &[\n");
     for function in modules.iter().flat_map(|m| &m.functions) {
@@ -216,7 +227,7 @@ fn readme(game: &str, info: &Info) -> String {
     let repo = repo.trim();
     format!(r#"# {title}, recompiled
 
-A native Windows and Linux version of {title}, made by translating the game's original Windows program statically into Rust, on a new runtime built on SDL3. The version is in `VERSION`, and releases are at https://github.com/{repo}/releases.
+A native Windows and Linux version of {title}, made by translating the game's original Windows program statically into Rust, on a new runtime built on SDL3. The version is in `VERSION`, and releases are at https://github.com/{repo}/releases. On macOS there are no releases, but you can [build it yourself](#building-on-macos).
 
 The coding was done by AI (Claude, by Anthropic). The testing was done by a human.
 
@@ -242,6 +253,29 @@ You need Docker, and nothing else.
 
 This builds an image with pinned tools (Rust, MinGW, SDL3, appimagetool), then the Windows zip and the Linux AppImage, into `dist/`.
 
+### Building on macOS
+
+The releases are for Windows and Linux only. Thank you to [abaranoff](https://github.com/abaranoff), who contributed the macOS build.
+
+You don't need Docker here. You need:
+
+- the Xcode Command Line Tools: `xcode-select --install`
+- Rust, from [rustup.rs](https://rustup.rs/) (1.88 was used)
+- SDL3, such as from [Homebrew](https://brew.sh/)
+- your copy of the game, as above
+
+Then, in a terminal:
+
+```sh
+brew install sdl3
+git clone https://github.com/{repo}.git {game}-source
+cd {game}-source
+cargo build --release --locked
+./target/release/{game}-rust
+```
+
+The program finds SDL3 beside itself (`libSDL3.0.dylib`), where macOS looks for libraries, or in Homebrew's or MacPorts' folder.
+
 ## Checking the code against your game
 
     ./regenerate.sh /path/to/your/game
@@ -266,11 +300,13 @@ This lists the changelog entries, the commits and the files that changed, then t
 
 ## Mods
 
-Each `.rs` file in `mods/` is hand-written Rust, and a `pub fn f_XXXXXXXX(cpu: &mut Cpu)` in one replaces the game's function at that address everywhere. The translated original stays callable as `o_XXXXXXXX`. Start a mod file with `use crate::code::*;` and `use recomp_runtime::Cpu;`. A line `//! launcher: LABEL` gives the mod an On/Off row in the launcher (`launcher-off:` for one that starts off, `launcher-advanced:` for one on the advanced page), and its functions then begin with `if !host::mod_enabled(cpu, "FILE") {{ return o_XXXXXXXX(cpu); }}`. `//! launcher-choice: LABEL = A | *B | C` gives a row with several values (`*` marks the default), read with `host::mod_choice(cpu, "FILE")`.
+Each `.rs` file in `mods/` is hand-written Rust, and a `pub fn f_XXXXXXXX(cpu: &mut Cpu)` in one replaces the game's function at that address everywhere. The translated original stays callable as `o_XXXXXXXX`. Start a mod file with `use crate::code::*;` and `use recomp_runtime::Cpu;`. A line `//! launcher: LABEL` gives the mod an On/Off row in the launcher (`launcher-off:` for one that starts off, `launcher-advanced:` for one on the Advanced tab; a label that starts `graphics:`, `sound:` or `advanced:` puts the row on that tab, whatever its kind), and its functions then begin with `if !host::mod_enabled(cpu, "FILE") {{ return o_XXXXXXXX(cpu); }}`. `//! launcher-choice: LABEL = A | *B | C` gives a row with several values (`*` marks the default), read with `host::mod_choice(cpu, "FILE")`.
 
 ## Licence
 
 The recompiler, the runtime, the mods and the build scripts are under the MIT licence in `LICENSE`.
+
+The launcher's text is drawn in two bitmap fonts that are built into the program: Unscii-16 by Viznut (https://github.com/viznut/unscii, public domain; see `host/assets/Unscii-LICENSE.txt`) and Spleen by Frederic Cambus (https://github.com/fcambus/spleen, BSD 2-Clause; its licence is in `host/assets/Spleen-LICENSE.txt`).
 
 The code in `src/code/` is translated from the program files of the original game, including the Microsoft C runtime it comes with. That code belongs to its rights holders, so no licence is granted for it here. This project isn't affiliated with or endorsed by them. Please buy the game.
 
@@ -553,6 +589,8 @@ fn main() -> ExitCode {
         // The main program stays where it is, because it has no relocations.
         let base = if image.is_dll { FIRST_DLL_BASE + index as u32 * DLL_SPACING } else { image.base };
         image.rebase(base);
+        // Of the file as the player has it, before any patch.
+        let fingerprint = image.fingerprint();
         if let Err(problem) = apply_patches(name, &mut image) {
             eprintln!("{name}: {problem}");
             return ExitCode::FAILURE;
@@ -568,7 +606,7 @@ fn main() -> ExitCode {
             }
             chunks.push(text);
         }
-        modules.push(Module { file: name.clone(), base, sha256: sha256.clone(), functions });
+        modules.push(Module { file: name.clone(), base, sha256: sha256.clone(), fingerprint, functions });
     }
     let known: HashSet<u32> = modules.iter().flat_map(|m| m.functions.iter().copied()).collect();
     let unknown: Vec<String> = overrides.iter().filter(|a| !known.contains(a)).map(|a| format!("f_{a:08x}")).collect();
