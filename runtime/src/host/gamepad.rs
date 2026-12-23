@@ -1,7 +1,9 @@
 //! A controller, working as a mouse. Strategy games like these have too many
 //! buttons on screen to map to a controller's, so the left stick moves the
 //! pointer, the right stick moves it slowly for small targets, and buttons or
-//! triggers click. The game only ever sees mouse messages and keys.
+//! triggers click. The game only ever sees mouse messages and keys. The buttons
+//! left over arrive as the key codes Windows has for them (VK_GAMEPAD_X and so
+//! on), which old games don't know: a mod gives them a meaning.
 
 use crate::cpu::Cpu;
 use crate::host::video;
@@ -23,7 +25,13 @@ const TRIGGER_PRESS: f32 = 0.5;
 const TRIGGER_RELEASE: f32 = 0.3;
 pub const BUTTON_SOUTH: u8 = 0;
 pub const BUTTON_EAST: u8 = 1;
+pub const BUTTON_WEST: u8 = 2;
+pub const BUTTON_NORTH: u8 = 3;
+pub const BUTTON_BACK: u8 = 4;
 pub const BUTTON_START: u8 = 6;
+pub const BUTTON_LEFT_STICK: u8 = 7;
+pub const BUTTON_RIGHT_STICK: u8 = 8;
+pub const BUTTON_LEFT_SHOULDER: u8 = 9;
 const BUTTON_RIGHT_SHOULDER: u8 = 10;
 const BUTTON_DPAD_UP: u8 = 11;
 const BUTTON_DPAD_DOWN: u8 = 12;
@@ -34,6 +42,12 @@ const KEY_LEFT: u32 = 0x25;
 const KEY_UP: u32 = 0x26;
 const KEY_RIGHT: u32 = 0x27;
 const KEY_DOWN: u32 = 0x28;
+const VK_GAMEPAD_X: u32 = 0xc5;
+const VK_GAMEPAD_Y: u32 = 0xc6;
+const VK_GAMEPAD_LEFT_SHOULDER: u32 = 0xc8;
+const VK_GAMEPAD_VIEW: u32 = 0xd0;
+const VK_GAMEPAD_LEFT_THUMBSTICK_BUTTON: u32 = 0xd1;
+const VK_GAMEPAD_RIGHT_THUMBSTICK_BUTTON: u32 = 0xd2;
 
 const SCREEN_RIGHT: i32 = 639;
 const SCREEN_BOTTOM: i32 = 479;
@@ -167,6 +181,12 @@ fn button_key(button: u8) -> Option<u32> {
         BUTTON_DPAD_DOWN => Some(KEY_DOWN),
         BUTTON_DPAD_LEFT => Some(KEY_LEFT),
         BUTTON_DPAD_RIGHT => Some(KEY_RIGHT),
+        BUTTON_WEST => Some(VK_GAMEPAD_X),
+        BUTTON_NORTH => Some(VK_GAMEPAD_Y),
+        BUTTON_LEFT_SHOULDER => Some(VK_GAMEPAD_LEFT_SHOULDER),
+        BUTTON_BACK => Some(VK_GAMEPAD_VIEW),
+        BUTTON_LEFT_STICK => Some(VK_GAMEPAD_LEFT_THUMBSTICK_BUTTON),
+        BUTTON_RIGHT_STICK => Some(VK_GAMEPAD_RIGHT_THUMBSTICK_BUTTON),
         _ => None,
     }
 }
@@ -174,6 +194,15 @@ fn button_key(button: u8) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_free_buttons_are_windows_gamepad_keys() {
+        let buttons = [BUTTON_WEST, BUTTON_NORTH, BUTTON_LEFT_SHOULDER, BUTTON_BACK, BUTTON_LEFT_STICK, BUTTON_RIGHT_STICK];
+        assert_eq!(buttons.map(button_key), [0xc5, 0xc6, 0xc8, 0xd0, 0xd1, 0xd2].map(Some));
+        assert_eq!(button_key(BUTTON_START), Some(KEY_ESCAPE));
+        // The guide button stays the system's.
+        assert_eq!(button_key(5), None);
+    }
 
     #[test]
     fn the_sticks_move_the_pointer_by_their_tilt_and_the_time() {

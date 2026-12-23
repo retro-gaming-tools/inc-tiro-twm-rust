@@ -13,10 +13,12 @@ mod glide_gl;
 mod glide_raster;
 mod kernel32;
 pub mod launcher;
+mod list_box;
 mod other;
 pub mod pool;
 pub mod registry;
 pub mod script;
+mod system_pointer;
 pub mod threads;
 pub mod timers;
 mod user32;
@@ -248,7 +250,7 @@ pub struct FileStep {
 const FILE_TRAIL: usize = 12;
 
 pub struct Search {
-    pub entries: Vec<(String, bool, u64)>,
+    pub entries: Vec<recomp_host::file_dates::Found>,
     pub position: usize,
 }
 
@@ -303,6 +305,10 @@ pub struct State {
     pub window_procedure: u32,
     pub messages: VecDeque<(u32, u32, u32)>,
     pub pointer: (u32, u32),
+    /// What `SetCursor` last set: a handle of `system_pointer`, or 0 for none.
+    pub cursor: u32,
+    /// The list boxes the game made, by window handle.
+    pub list_boxes: HashMap<u32, list_box::ListBox>,
     /// The real mouse's buttons and wheel, also without a window, for scripts.
     pub mouse: video::Mouse,
     pub pad: gamepad::Pad,
@@ -378,6 +384,8 @@ impl State {
             window_procedure: 0,
             messages: VecDeque::new(),
             pointer: (320, 240),
+            cursor: 0,
+            list_boxes: HashMap::new(),
             mouse: video::Mouse::default(),
             pad: gamepad::Pad::default(),
             clock_reads: (0, 0),

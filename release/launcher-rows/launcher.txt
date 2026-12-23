@@ -1,0 +1,14 @@
+tab: Main
+title: INCUBATION
+tabs: Main, Graphics, Hotkeys, Advanced
+status: Found: GOG release 1.52e, on disc
+theme: style=leather;background=17161a;panel=1e1d21;selected=2e2c31;border=8e8882;text=cecace;value=f2ece4;good=46c85a;bad=e2503c;dim=7e7872
+row: Choose folder... | 
+row: Choose a disc image or game file | 
+row: Text language | < English >
+row: Wilderness Missions | < Off >
+row: Ask before giving up | < On >
+row: Start game | 
+row: Quit | 
+footer: Drop a disc image or folder here
+footer: Arrows/d-pad, Enter/A, Esc to quit

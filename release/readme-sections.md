@@ -2,7 +2,7 @@
 
 - **Native on Windows and Linux** (AppImage): no Wine, compatibility settings or wrappers.
 - **Higher 3D resolution**: the Glide renderer's 3D view from 640 x 480 up to 3840 x 2880, drawn on the graphics card, with no 3dfx card or Glide wrapper.
-- **Controller support**: play the menus and missions with a gamepad as the mouse ([controls](#controller)).
+- **Controller support**: play the menus and missions with a gamepad as the mouse, with buttons for a mission's main commands ([controls](#controller)).
 - **Smooth frame rate**: an even 30 frames a second in step with the display, or 60 (animations then run twice as fast).
 - **Fullscreen or window**, switched with F11 at any time.
 - **English or German texts**, chosen in the launcher.
@@ -92,6 +92,22 @@ A disc image with the same program files, or a game folder that's read-only, is 
 - CD music and the cutscenes' sound.
 - English and German texts.
 
+### Keyboard
+
+The letter keys in a mission need **Shift** or Caps Lock, as in the original; a small letter does nothing:
+
+| Key | Does |
+|---|---|
+| D | Defence mode |
+| H | Heal |
+| W | The weapon's second mode |
+| S | Stimulant |
+| R | Rest |
+| U | Use |
+| T | Shows a visible enemy |
+| G | Magnifying glass: then click an alien for its information page |
+| B | The mission's briefing |
+
 ### Controller
 
 The controller works as the mouse, in the menus and in missions:
@@ -102,9 +118,20 @@ The controller works as the mouse, in the menus and in missions:
 | Right stick | Moves the pointer slowly, for small targets |
 | A or RT | Left click |
 | B or LT | Right click |
-| Start | Escape |
-| D-pad | Arrow keys |
+| Start | Escape; in a mission, asks whether to give up |
+| D-pad | Arrow keys; in a mission, left and right turn the camera |
 | RB | Frame counter on and off |
+
+In a mission it also has buttons for the commands you need most:
+
+| Control | Does | Key |
+|---|---|---|
+| X | The next soldier with action points left | Tab |
+| Y | Switches between the soldier's eyes and the camera on the soldier | Space |
+| LB | Shows a visible enemy | T |
+| Right stick pressed | Magnifying glass on and off; with it on, A on an alien opens its information page | G |
+
+Everything else in a mission is a click on its button on the screen, such as ending the turn. Back and the left stick pressed do nothing. A button you make a hotkey on the launcher's *Hotkeys* tab does that instead.
 
 The port's *Give up?* question has a pointer the sticks move, as in the game.
 
@@ -113,8 +140,6 @@ To save with the controller, press A on a slot in the save window, then A on it 
 VSync (**F7** on the keyboard) and anti-aliasing (**F6**) have no button of their own; give them one on the launcher's *Hotkeys* tab.
 
 ## Known limits
-
-- The controller has no buttons of its own for the game's keyboard commands; those stay on the keyboard.
 
 - No multiplayer.
 - The picture is 4:3. Menus and the interface stay at 640 x 480, scaled to the window.

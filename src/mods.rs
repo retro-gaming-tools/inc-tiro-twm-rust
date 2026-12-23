@@ -19,6 +19,9 @@ pub use language_check::*;
 #[path = "../mods/mission_select.rs"]
 pub mod mission_select;
 pub use mission_select::*;
+#[path = "../mods/pad_keys.rs"]
+pub mod pad_keys;
+pub use pad_keys::*;
 #[path = "../mods/pad_save.rs"]
 pub mod pad_save;
 pub use pad_save::*;

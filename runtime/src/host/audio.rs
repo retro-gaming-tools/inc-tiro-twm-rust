@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 const DS_OK: u32 = 0;
 const MIX_RATE: f64 = 44_100.0;
 const MAX_MIX_SECONDS: f64 = 0.25;
+/// How far the mix may be behind when a sound starts, stops or moves, before it
+/// is brought up to now first (`catch_up`): several sounds started together
+/// don't each make a round of a few frames.
+const BEHIND: Duration = Duration::from_millis(10);
 /// Frames of silence put ahead of the sound when the device has run dry (46 ms),
 /// so that late and uneven rounds don't leave it waiting.
 const CUSHION: usize = 2048;
@@ -325,22 +329,51 @@ fn build_tables(cpu: &mut Cpu) {
         method!(0x2c, 8, |cpu| { lock(cpu) }),
         method!(0x30, 4, |cpu| {
             let (this, flags) = (cpu.arg(0), cpu.arg(3));
-            let buffer = buffer_mut(cpu, this);
-            buffer.playing = true;
-            buffer.looping = flags & PLAY_LOOPING != 0;
+            play(cpu, this, flags);
             DS_OK
         }),
-        method!(0x34, 2, |cpu| { let (this, at) = (cpu.arg(0), cpu.arg(1)); buffer_mut(cpu, this).position = at as f64; DS_OK }),
+        method!(0x34, 2, |cpu| { let (this, at) = (cpu.arg(0), cpu.arg(1)); move_to(cpu, this, at); DS_OK }),
         method!(0x3c, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1) as i32); buffer_mut(cpu, this).volume = value as f64; DS_OK }),
         method!(0x40, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1) as i32); buffer_mut(cpu, this).pan = value as f64; DS_OK }),
         method!(0x44, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1)); set_frequency(buffer_mut(cpu, this), value); DS_OK }),
-        method!(0x48, 1, |cpu| { let this = cpu.arg(0); buffer_mut(cpu, this).playing = false; DS_OK }),
+        method!(0x48, 1, |cpu| { let this = cpu.arg(0); stop(cpu, this); DS_OK }),
         method!(0x4c, 5, |_cpu| { DS_OK }),
         method!(0x50, 1, |_cpu| { DS_OK }),
     ]);
     cpu.host.audio.device_vtable = ddraw::build_vtable(cpu, "IDirectSound", 11, &device);
     cpu.host.audio.buffer_vtable = ddraw::build_vtable(cpu, "IDirectSoundBuffer", 21, &buffer);
     open_stream(&mut cpu.host.audio);
+}
+
+/// Brings the mix up to now before a sound starts, stops or moves. The game can
+/// be busy for a second right before (loading), and `pump` then makes up to a
+/// quarter second of sound for that time. Left for after `Play`, it was made
+/// with the sound that had only just started, which lost its beginning.
+fn catch_up(cpu: &mut Cpu) {
+    if cpu.host.audio.last_mix.elapsed() >= BEHIND {
+        pump(cpu);
+    }
+}
+
+/// The buffer's `Play`.
+fn play(cpu: &mut Cpu, this: u32, flags: u32) {
+    catch_up(cpu);
+    let buffer = buffer_mut(cpu, this);
+    buffer.playing = true;
+    buffer.looping = flags & PLAY_LOOPING != 0;
+}
+
+/// The buffer's `Stop`: what it played until now is heard, and its position is
+/// where it stopped.
+fn stop(cpu: &mut Cpu, this: u32) {
+    catch_up(cpu);
+    buffer_mut(cpu, this).playing = false;
+}
+
+/// The buffer's `SetCurrentPosition`, in bytes.
+fn move_to(cpu: &mut Cpu, this: u32, at: u32) {
+    catch_up(cpu);
+    buffer_mut(cpu, this).position = at as f64;
 }
 
 fn sample_at(cpu: &Cpu, buffer: &Buffer, frame: u32, channel: u32) -> f32 {
@@ -796,6 +829,47 @@ mod tests {
         let start = Instant::now();
         let now = start + Duration::from_secs(3);
         assert_eq!(frames_due(start, now), ((MAX_MIX_SECONDS * MIX_RATE) as usize, now));
+    }
+
+    /// A second of 22,050 Hz stereo (88,200 bytes), and how long the last round is ago.
+    fn a_second_of_sound(cpu: &mut crate::cpu::Cpu, playing: bool, stall: Duration) -> u32 {
+        let (buffer, data) = (cpu.allocate(8), cpu.allocate(88_200));
+        let made = super::Buffer { data, size: 88_200, channels: 2, bits: 16, frequency: 22_050.0, native_rate: 22_050.0, playing, looping: true, references: 1, ..super::Buffer::default() };
+        cpu.host.audio.buffers.insert(buffer, made);
+        cpu.host.audio.last_mix = Instant::now().checked_sub(stall).unwrap();
+        buffer
+    }
+
+    #[test]
+    fn a_sound_played_after_a_stall_keeps_its_beginning() {
+        let mut cpu = crate::cpu::test_cpu();
+        let buffer = a_second_of_sound(&mut cpu, false, Duration::from_secs(1));
+        super::play(&mut cpu, buffer, super::PLAY_LOOPING);
+        super::pump(&mut cpu);
+        let position = cpu.host.audio.buffers[&buffer].position;
+        // Made with the stall's quarter second, it was 22,050 bytes on at once.
+        assert!(position < 4_410.0, "the sound ran {position} bytes ahead at once");
+    }
+
+    #[test]
+    fn a_sound_stopped_after_a_stall_has_played_up_to_the_stop() {
+        let mut cpu = crate::cpu::test_cpu();
+        let buffer = a_second_of_sound(&mut cpu, true, Duration::from_millis(100));
+        super::stop(&mut cpu, buffer);
+        let sound = cpu.host.audio.buffers[&buffer];
+        assert!(!sound.playing);
+        // The hundred milliseconds before the stop are 8,820 bytes.
+        assert!(sound.position > 8_000.0 && sound.position < 14_000.0, "{}", sound.position);
+    }
+
+    #[test]
+    fn a_sound_moved_after_a_stall_goes_on_from_its_new_place() {
+        let mut cpu = crate::cpu::test_cpu();
+        let buffer = a_second_of_sound(&mut cpu, true, Duration::from_secs(1));
+        super::move_to(&mut cpu, buffer, 44_100);
+        super::pump(&mut cpu);
+        let position = cpu.host.audio.buffers[&buffer].position;
+        assert!((44_100.0..48_510.0).contains(&position), "{position}");
     }
 
     #[test]

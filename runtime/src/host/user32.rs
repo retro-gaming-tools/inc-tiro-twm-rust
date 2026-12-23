@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use super::table;
 use crate::cpu::{Cpu, GuestFn};
-use crate::host::{audio, gamepad, script, video};
+use crate::host::{audio, gamepad, list_box, script, system_pointer, video};
 
 const SCREEN_WIDTH: u32 = 640;
 const SCREEN_HEIGHT: u32 = 480;
@@ -17,6 +17,9 @@ const WM_ACTIVATE: u32 = 6;
 const WM_SETFOCUS: u32 = 7;
 const WM_SHOWWINDOW: u32 = 0x18;
 const WM_PAINT: u32 = 0xf;
+const WM_SETCURSOR: u32 = 0x20;
+/// WM_MOUSEMOVE to WM_XBUTTONDBLCLK.
+const MOUSE_MESSAGES: std::ops::RangeInclusive<u32> = 0x200..=0x20d;
 
 /// Ends a function in a `table!` entry early, with a result of FALSE.
 macro_rules! return_false {
@@ -142,6 +145,13 @@ fn peek_message(cpu: &mut Cpu, at: u32, first: u32, last: u32, flags: u32) -> u3
         audio::pump(cpu);
     }
     let Some((message, wparam, lparam)) = take_message(&mut cpu.host.messages, first, last, flags & REMOVE != 0) else { return 0 };
+    // Windows asks the window for its pointer before each mouse message. Incubation shows or
+    // hides Windows' own there, so it goes away again after pointer level 3.
+    if flags & REMOVE != 0 && MOUSE_MESSAGES.contains(&message) && cpu.host.window_shown {
+        const CLIENT_AREA: u32 = 1;
+        let window = cpu.host.window;
+        send(cpu, WM_SETCURSOR, window, message << 16 | CLIENT_AREA);
+    }
     cpu.fill(at, MSG_SIZE, 0);
     let window = cpu.host.window;
     cpu.w32(at, window);
@@ -173,9 +183,16 @@ pub fn find_user(name: &str) -> Option<GuestFn> {
         }
         "RegisterClassA" 1 |cpu| { let class = cpu.arg(0); cpu.host.window_procedure = cpu.r32(class + 4); 1 }
         "CreateWindowExA" 12 |cpu| {
-            // Later windows are the game's child controls, such as list boxes.
-            // Only the first is the real one: the others just need a handle.
+            // Later windows are the game's child controls. Only the first is the
+            // real one: the others just need a handle, and a list box its entries.
             let window = cpu.host.handle();
+            const LARGEST_ATOM: u32 = 0xffff; // A class can be given as a number.
+            let class = cpu.arg(1);
+            if class > LARGEST_ATOM && list_box::is_list_box(&cpu.string(class)) {
+                let list = list_box::ListBox::new(cpu.arg(3));
+                cpu.host.list_boxes.insert(window, list);
+                return_value!(window);
+            }
             if cpu.host.window != 0 {
                 return_value!(window);
             }
@@ -200,7 +217,11 @@ pub fn find_user(name: &str) -> Option<GuestFn> {
         "UpdateWindow" 1 |cpu| { cpu.host.messages.push_back((WM_PAINT, 0, 0)); 1 }
         // The game ends its message loop from the WM_DESTROY this sends.
         "DestroyWindow" 1 |cpu| {
-            if cpu.arg(0) != cpu.host.window {
+            let window = cpu.arg(0);
+            if cpu.host.list_boxes.remove(&window).is_some() {
+                return_value!(1);
+            }
+            if window != cpu.host.window {
                 return_false!();
             }
             send(cpu, WM_DESTROY, 0, 0);
@@ -213,8 +234,8 @@ pub fn find_user(name: &str) -> Option<GuestFn> {
         "SetFocus" 1 |cpu| { cpu.host.window }
         "GetActiveWindow" 0 |cpu| { cpu.host.window }
         "EnableWindow" 2 |_cpu| { 0 }
-        "SetCursor" 1 |_cpu| { 0 }
-        "LoadCursorA" 2 |_cpu| { 0x10 }
+        "SetCursor" 1 |cpu| { let cursor = cpu.arg(0); std::mem::replace(&mut cpu.host.cursor, cursor) }
+        "LoadCursorA" 2 |cpu| { system_pointer::load(cpu.arg(1)) }
         "LoadIconA" 2 |_cpu| { 0x14 }
         "GetSystemMetrics" 1 |cpu| {
             match cpu.arg(0) {
@@ -305,10 +326,11 @@ pub fn find_user(name: &str) -> Option<GuestFn> {
             send(cpu, message, wparam, lparam)
         }
         "SendMessageA" 4 |cpu| {
-            if cpu.arg(0) != cpu.host.window {
-                return_false!(); // Child controls aren't simulated.
+            let (window, message, wparam, lparam) = (cpu.arg(0), cpu.arg(1), cpu.arg(2), cpu.arg(3));
+            if window != cpu.host.window {
+                // Of the child controls, only list boxes do something.
+                return_value!(list_box::send(cpu, window, message, wparam, lparam).unwrap_or(0));
             }
-            let (message, wparam, lparam) = (cpu.arg(1), cpu.arg(2), cpu.arg(3));
             send(cpu, message, wparam, lparam)
         }
         // As Windows' does, WM_CLOSE (0x10) destroys the window, and the game
@@ -338,7 +360,8 @@ pub fn find_user(name: &str) -> Option<GuestFn> {
         "ReleaseDC" 2 |_cpu| { 1 }
         "FillRect" 3 |_cpu| { 1 }
         "MessageBoxA" 4 |cpu| {
-            println!("message box: {}: {}", cpu.string(cpu.arg(2)), cpu.string(cpu.arg(1)));
+            // In the log too: it's often the game's reason for ending.
+            crate::runlog::say(&format!("message box: {}: {}", cpu.string(cpu.arg(2)), cpu.string(cpu.arg(1))));
             1
         }
     }
@@ -379,7 +402,9 @@ pub fn find_gdi(name: &str) -> Option<GuestFn> {
 
 #[cfg(test)]
 mod tests {
-    use super::{system_parameter, take_message};
+    use super::{find_user, system_parameter, take_message};
+    use crate::cpu::{test_cpu, Cpu};
+    use crate::host::ddraw;
     use std::collections::VecDeque;
 
     const WM_CLOSE: u32 = 0x10;
@@ -426,5 +451,131 @@ mod tests {
         assert_eq!(system_parameter(3), &[6, 10, 1]);
         assert_eq!(system_parameter(0x70), &[10]);
         assert_eq!(system_parameter(0x2f), &[0]);
+    }
+
+    /// Calls a user32 function as the game does, with its arguments on the stack.
+    fn call(cpu: &mut Cpu, name: &str, arguments: &[u32]) -> u32 {
+        let stack = cpu.esp;
+        for &argument in arguments.iter().rev() {
+            cpu.push(argument);
+        }
+        cpu.push(0);
+        find_user(name).unwrap()(cpu);
+        cpu.esp = stack;
+        cpu.eax
+    }
+
+    fn text(cpu: &mut Cpu, text: &str) -> u32 {
+        let at = cpu.allocate(100);
+        cpu.write_string(at, text);
+        at
+    }
+
+    fn list_box(cpu: &mut Cpu, style: u32) -> u32 {
+        cpu.host.window = 1; // The game's own window is there already.
+        let class = text(cpu, "LISTBOX");
+        call(cpu, "CreateWindowExA", &[0, class, 0, style, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    #[test]
+    fn a_hidden_list_box_keeps_the_names_a_game_puts_in() {
+        // Incubation's soldiers: every row showed a number instead of a name, and
+        // the list didn't scroll (coverage test, 2026-12-23).
+        const NOT_THERE: u32 = u32::MAX;
+        let mut cpu = test_cpu();
+        let list = list_box(&mut cpu, 0);
+        for (index, name) in ["Bratt", "West", "M\u{fc}ller"].into_iter().enumerate() {
+            let name = text(&mut cpu, name);
+            assert_eq!(call(&mut cpu, "SendMessageA", &[list, 0x180, 0, name]), index as u32);
+        }
+        assert_eq!(call(&mut cpu, "SendMessageA", &[list, 0x18b, 0, 0]), 3);
+        let buffer = text(&mut cpu, "11");
+        assert_eq!(call(&mut cpu, "SendMessageA", &[list, 0x189, 2, buffer]), 6);
+        assert_eq!(cpu.string(buffer), "M\u{fc}ller");
+        assert_eq!(call(&mut cpu, "SendMessageA", &[list, 0x189, 3, buffer]), NOT_THERE);
+        assert_eq!(cpu.string(buffer), "M\u{fc}ller");
+        call(&mut cpu, "SendMessageA", &[list, 0x184, 0, 0]);
+        assert_eq!(call(&mut cpu, "SendMessageA", &[list, 0x18b, 0, 0]), 0);
+        assert_eq!(call(&mut cpu, "DestroyWindow", &[list]), 1);
+    }
+
+    #[test]
+    fn a_sorted_list_box_keeps_its_entries_in_order() {
+        let mut cpu = test_cpu();
+        let list = list_box(&mut cpu, 2);
+        for name in ["west", "Bratt", "Maxon"] {
+            let name = text(&mut cpu, name);
+            call(&mut cpu, "SendMessageA", &[list, 0x180, 0, name]);
+        }
+        let buffer = text(&mut cpu, "");
+        for (index, name) in ["Bratt", "Maxon", "west"].into_iter().enumerate() {
+            call(&mut cpu, "SendMessageA", &[list, 0x189, index as u32, buffer]);
+            assert_eq!(cpu.string(buffer), name);
+        }
+    }
+
+    #[test]
+    fn the_pointer_a_game_sets_is_in_the_windows_picture_until_it_takes_it_away() {
+        // Incubation's pointer level 3 showed no pointer at all (2026-12-23).
+        let mut cpu = test_cpu();
+        let pixels = cpu.allocate(640 * 480 * 2);
+        cpu.fill(pixels, 640 * 480 * 2, 0x55);
+        cpu.host.draw.primary = 1;
+        cpu.host.draw.surfaces.insert(1, ddraw::Surface { width: 640, height: 480, pixels, back: 0, key: 0, bytes: 2 });
+        cpu.host.pointer = (300, 200);
+        let near = |cpu: &mut Cpu| {
+            let (shown, pitch) = ddraw::frame_for_window(cpu).unwrap();
+            let pixel = |x: usize, y: usize| unsafe { (shown.add(y * pitch as usize + x * 2) as *const u16).read_unaligned() };
+            [pixel(300, 200), pixel(301, 202), pixel(299, 200)]
+        };
+        const GROUND: u16 = 0x5555;
+        assert_eq!(near(&mut cpu), [GROUND; 3]);
+        let arrow = call(&mut cpu, "LoadCursorA", &[0, 0x7f00]);
+        call(&mut cpu, "SetCursor", &[arrow]);
+        assert_eq!(near(&mut cpu), [0, 0xffff, GROUND]);
+        let (width, _, shot) = ddraw::current_frame(&cpu).unwrap();
+        let at = (200 * width as usize + 300) * 3;
+        assert_eq!(shot[at..at + 3], [0; 3], "a script's picture shows it too");
+        // The game's own picture stays as it was.
+        assert_eq!(cpu.r16(pixels + (200 * 640 + 300) * 2), GROUND);
+        assert_eq!(call(&mut cpu, "SetCursor", &[0]), arrow);
+        assert_eq!(near(&mut cpu), [GROUND; 3]);
+    }
+
+    #[test]
+    fn the_window_is_asked_for_its_pointer_before_a_mouse_message() {
+        const NOTED: u32 = 0x3000;
+        const WM_SETCURSOR: u32 = 0x20;
+        fn procedure(cpu: &mut Cpu) {
+            if cpu.arg(1) == WM_SETCURSOR {
+                let about = cpu.arg(3);
+                cpu.w32(NOTED, about);
+            }
+            cpu.finish(1, 4);
+        }
+        let mut cpu = test_cpu();
+        cpu.host.window = 1;
+        cpu.host.window_shown = true;
+        cpu.host.window_procedure = cpu.thunk("a window procedure", Some(procedure));
+        let message = cpu.allocate(28);
+        cpu.host.messages.push_back((WM_KEYDOWN, 1, 0));
+        cpu.host.messages.push_back((0x200, 0, 7));
+        assert_eq!(call(&mut cpu, "PeekMessageA", &[message, 0, 0, 0, 1]), 1);
+        assert_eq!(cpu.r32(NOTED), 0, "not for a key");
+        assert_eq!(call(&mut cpu, "PeekMessageA", &[message, 0, 0, 0, 1]), 1);
+        assert_eq!(cpu.r32(NOTED), 0x200 << 16 | 1);
+        assert_eq!((cpu.r32(message + 4), cpu.r32(message + 12)), (0x200, 7), "the mouse message still arrives");
+    }
+
+    #[test]
+    fn a_message_box_of_the_game_is_in_the_log() {
+        let path = std::env::temp_dir().join(format!("message-box-{}.log", std::process::id()));
+        crate::runlog::start_at(&path);
+        let mut cpu = test_cpu();
+        let (body, title) = (text(&mut cpu, "No 3Dfx card"), text(&mut cpu, "Incubation"));
+        assert_eq!(call(&mut cpu, "MessageBoxA", &[0, body, title, 0]), 1);
+        let log = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(log.contains("message box: Incubation: No 3Dfx card"), "{log:?}");
     }
 }

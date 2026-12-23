@@ -1,4 +1,4 @@
-Incubation Recompiled 0.8-beta
+Incubation Recompiled 0.9-beta
 ==============================
 
 A native Windows and Linux version of Battle Isle: Incubation (Blue Byte, 1997).
@@ -102,10 +102,13 @@ Features
 
 Controls
 --------
-Mouse and keyboard as in the original. A controller works as a mouse:
+Mouse and keyboard as in the original. The letter keys in a mission need
+Shift or Caps Lock. A controller works as a mouse:
 - Left stick: move the pointer. Right stick: move it slowly.
 - A or right trigger: left click. B or left trigger: right click.
 - Start: Escape. D-pad: arrow keys. RB: frame counter.
+- In a mission, X: the next soldier. Y: the soldier's view and back.
+  LB: a visible enemy. Right stick pressed: magnifying glass on and off.
 - To save, press A on a slot in the save window, then A on it again. A new
   save is named "Save" and its number; a name of your own needs the keyboard.
 

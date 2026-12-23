@@ -11,6 +11,15 @@ use std::time::{Duration, Instant};
 
 mod dialog;
 
+/// What SDL is told before it starts. Relative mode (the window holds the mouse)
+/// moves by the system's pointer speed and acceleration, not raw counts, which
+/// feel slow. Text input stays on (`SDL_StartTextInput` below), and no on-screen
+/// keyboard opens for it, such as the Steam Deck's, over the game.
+const SDL_HINTS: &[(&std::ffi::CStr, &std::ffi::CStr)] = &[
+    (c"SDL_MOUSE_RELATIVE_SYSTEM_SCALE", c"1"),
+    (c"SDL_ENABLE_SCREEN_KEYBOARD", c"0"),
+];
+
 const INIT_VIDEO: u32 = 0x20;
 const INIT_GAMEPAD: u32 = 0x2000;
 const WINDOW_FULLSCREEN: u64 = 0x1;
@@ -174,8 +183,7 @@ impl GlScreen {
             // Anti-aliasing's functions, from the same context (none: it stays off).
             recomp_msaa::load(address);
             let (renderer, version) = (gl.string(gl::RENDERER), gl.string(gl::VERSION));
-            let lower = renderer.to_lowercase();
-            if !forced && ["llvmpipe", "softpipe", "swrast", "software"].iter().any(|name| lower.contains(name)) {
+            if !forced && gl::is_software(&renderer) {
                 crate::runlog::say(&format!("OpenGL here is software ({renderer}), so the processor draws"));
                 return None;
             }
@@ -376,10 +384,10 @@ impl Video {
             let set_logical: unsafe extern "C" fn(Pointer, c_int, c_int, c_int) -> bool = symbol(library, "SDL_SetRenderLogicalPresentation");
             let create_texture: unsafe extern "C" fn(Pointer, u32, c_int, c_int, c_int) -> Pointer = symbol(library, "SDL_CreateTexture");
             let hide_cursor: unsafe extern "C" fn() -> bool = symbol(library, "SDL_HideCursor");
-            // Relative mode (the window holds the mouse) moves by the system's
-            // pointer speed and acceleration, not raw counts, which feel slow.
             let set_hint: unsafe extern "C" fn(*const c_char, *const c_char) -> bool = symbol(library, "SDL_SetHint");
-            set_hint(c"SDL_MOUSE_RELATIVE_SYSTEM_SCALE".as_ptr(), c"1".as_ptr());
+            for (name, value) in SDL_HINTS {
+                set_hint(name.as_ptr(), value.as_ptr());
+            }
             if !init(INIT_VIDEO) {
                 return None;
             }
@@ -1236,6 +1244,14 @@ pub fn pump(cpu: &mut Cpu) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_input_opens_no_on_screen_keyboard() {
+        // Text input is on from the start, and a Steam Deck in game mode opened its
+        // keyboard over the game for it.
+        let hint = super::SDL_HINTS.iter().find(|(name, _)| name.to_bytes() == b"SDL_ENABLE_SCREEN_KEYBOARD");
+        assert_eq!(hint.map(|(_, value)| value.to_bytes()), Some(&b"0"[..]));
+    }
 
     #[test]
     fn mouse_messages_report_every_button_held() {

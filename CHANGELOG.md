@@ -2,6 +2,17 @@
 
 Newest first. Each version has a tag `v<version>`, and `./changes.sh <old> <new>` shows the full diff between two of them, such as `./changes.sh 0.4-beta 0.5-beta`.
 
+## 0.9-beta (2026-12-23)
+
+- The controller has buttons for a mission's commands: X the next soldier, Y the soldier's view, LB a visible enemy, the right stick pressed the magnifying glass.
+- The list of soldiers in the supply base shows their names; before, every row showed a number. With more than nine soldiers the list now scrolls.
+- With the *Software* renderer, the third pointer setting in the option bar shows an arrow; before, the pointer disappeared.
+- Error messages of the game itself are now in `incubation-rust.log`, to attach to an issue.
+- A sound that starts right after loading keeps its beginning; up to a quarter of a second could be cut off.
+- On a Steam Deck, the on-screen keyboard no longer opens over the game when it starts.
+- With VSync off, the frame rate is exact: 60 and 30 frames a second, where it was 59.3 and 29.8.
+- Disc images made with Alcohol 120% (`.mdf`) that hold the disc's subchannel data can be read; before, the launcher refused them.
+
 ## 0.8-beta (2026-12-15)
 
 - **Anti-aliasing** (MSAA 2x, 4x or 8x) smooths the edges of the Glide renderer's 3D: a new launcher row *Anti-aliasing*, **F6** in the game, or `--msaa=2`, `4` or `8` on the command line. Off by default.

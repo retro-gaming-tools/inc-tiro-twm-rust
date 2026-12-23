@@ -2,6 +2,7 @@
 //! pixel, or 8 bits with a palette when the game sets such a display mode.
 //! Everything is software here: a frame is whatever the primary surface holds.
 
+use super::system_pointer;
 use crate::cpu::{Cpu, GuestFn};
 use std::collections::HashMap;
 
@@ -55,7 +56,8 @@ pub struct Draw {
     pub palettes: HashMap<u32, Vec<[u8; 3]>>,
     /// The palette set on the primary surface.
     pub shown_palette: u32,
-    /// An 8-bit frame turned into 16-bit pixels for the window.
+    /// A frame made for the window: an 8-bit one turned into 16-bit pixels, or one with
+    /// Windows' pointer drawn on it.
     pub converted: Vec<u16>,
     /// A picture the game drew on its window with GDI, as 16-bit pixels of the
     /// game's screen size. It is what the window shows until the next Flip.
@@ -213,6 +215,16 @@ fn flip(cpu: &mut Cpu) -> u32 {
     DD_OK
 }
 
+/// When the next frame is due without VSync, `interval` after the last one, which
+/// was due at `due` and shown at `shown`. A wait always ends a little late (0.15 ms
+/// measured), and counting from `shown` added that to every frame: 59.3 a second,
+/// not 60. A frame that came really late starts the beat anew, so that no short
+/// one follows it.
+fn next_frame(due: std::time::Instant, shown: std::time::Instant, interval: std::time::Duration) -> std::time::Instant {
+    let late = shown.saturating_duration_since(due);
+    if late < interval / 8 { due + interval } else { shown + interval }
+}
+
 /// A real Flip waits for the display, and game timing depends on that.
 pub fn wait_for_refresh(cpu: &mut Cpu) {
     use std::time::{Duration, Instant};
@@ -232,7 +244,7 @@ pub fn wait_for_refresh(cpu: &mut Cpu) {
         // hidden window.
         (shown + interval.saturating_sub(refresh / 2)).max(cpu.host.draw.last_target + interval.mul_f32(0.9))
     } else {
-        cpu.host.draw.last_flip + interval
+        next_frame(cpu.host.draw.last_target, cpu.host.draw.last_flip, interval)
     };
     let now = Instant::now();
     if target > now {
@@ -369,13 +381,19 @@ pub fn frame_for_window(cpu: &mut Cpu) -> Option<(*const u8, u32)> {
         return Some((picture.as_ptr() as *const u8, super::GAME_WIDTH as u32 * 2));
     }
     let surface = *cpu.host.draw.surfaces.get(&cpu.host.draw.primary)?;
-    if surface.bytes == 2 {
+    if surface.bytes == 2 && cpu.host.cursor == 0 {
         return Some((unsafe { cpu.memory.add(surface.pixels as usize) } as *const u8, surface.width * 2));
     }
-    let colors = shown_colors(cpu);
-    let table: Vec<u16> = colors.iter().map(|c| (c[0] as u16 >> 3) << 11 | (c[1] as u16 >> 2) << 5 | c[2] as u16 >> 3).collect();
-    let indices = cpu.bytes(surface.pixels, surface.width * surface.height);
-    let converted: Vec<u16> = indices.iter().map(|&index| table[index as usize]).collect();
+    let mut converted: Vec<u16> = if surface.bytes == 2 {
+        cpu.bytes(surface.pixels, surface.width * surface.height * 2).chunks_exact(2).map(|pixel| u16::from_le_bytes([pixel[0], pixel[1]])).collect()
+    } else {
+        let colors = shown_colors(cpu);
+        let table: Vec<u16> = colors.iter().map(|c| (c[0] as u16 >> 3) << 11 | (c[1] as u16 >> 2) << 5 | c[2] as u16 >> 3).collect();
+        cpu.bytes(surface.pixels, surface.width * surface.height).iter().map(|&index| table[index as usize]).collect()
+    };
+    for (at, white) in system_pointer::pixels(cpu.host.cursor, cpu.host.pointer, (surface.width, surface.height)) {
+        converted[at] = if white { 0xffff } else { 0 };
+    }
     cpu.host.draw.converted = converted;
     Some((cpu.host.draw.converted.as_ptr() as *const u8, surface.width * 2))
 }
@@ -560,17 +578,20 @@ pub fn current_frame(cpu: &Cpu) -> Option<(u32, u32, Vec<u8>)> {
         return Some((width as u32, height as u32, bytes));
     }
     let surface = cpu.host.draw.surfaces.get(&cpu.host.draw.primary)?;
+    let mut pixels = Vec::with_capacity((surface.width * surface.height * 3) as usize);
     if surface.bytes == 1 {
         let colors = shown_colors(cpu);
-        let indices = cpu.bytes(surface.pixels, surface.width * surface.height);
-        return Some((surface.width, surface.height, indices.iter().flat_map(|&index| colors[index as usize]).collect()));
+        pixels.extend(cpu.bytes(surface.pixels, surface.width * surface.height).iter().flat_map(|&index| colors[index as usize]));
+    } else {
+        for at in 0..surface.width * surface.height {
+            let value = cpu.r16(surface.pixels + at * 2) as u32;
+            pixels.push(((value >> 11) * 255 / 31) as u8);
+            pixels.push((((value >> 5) & 63) * 255 / 63) as u8);
+            pixels.push(((value & 31) * 255 / 31) as u8);
+        }
     }
-    let mut pixels = Vec::with_capacity((surface.width * surface.height * 3) as usize);
-    for at in 0..surface.width * surface.height {
-        let value = cpu.r16(surface.pixels + at * 2) as u32;
-        pixels.push(((value >> 11) * 255 / 31) as u8);
-        pixels.push((((value >> 5) & 63) * 255 / 63) as u8);
-        pixels.push(((value & 31) * 255 / 31) as u8);
+    for (at, white) in system_pointer::pixels(cpu.host.cursor, cpu.host.pointer, (surface.width, surface.height)) {
+        pixels[at * 3..at * 3 + 3].fill(if white { 255 } else { 0 });
     }
     Some((surface.width, surface.height, pixels))
 }
@@ -593,5 +614,34 @@ pub fn find(name: &str) -> Option<GuestFn> {
             cpu.w32(out, at);
             DD_OK
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_frame;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn waking_a_little_late_does_not_slow_the_frames_down() {
+        let interval = Duration::from_micros(16_667);
+        let start = Instant::now();
+        let (mut due, mut shown) = (start, start);
+        // Ten seconds of waits that each end 0.15 ms late, as measured: with the
+        // lateness added to every frame it was 59.3 frames a second, not 60.
+        for _ in 0..600 {
+            due = next_frame(due, shown, interval);
+            shown = due + Duration::from_micros(150);
+        }
+        let taken = shown - start;
+        assert!(taken < Duration::from_millis(10_005), "600 frames took {taken:?}");
+    }
+
+    #[test]
+    fn a_late_frame_is_not_made_up_for_with_a_short_one() {
+        let interval = Duration::from_micros(33_333);
+        let due = Instant::now();
+        let shown = due + Duration::from_millis(20);
+        assert_eq!(next_frame(due, shown, interval), shown + interval);
     }
 }

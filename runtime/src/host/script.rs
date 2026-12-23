@@ -445,6 +445,12 @@ pub fn advance(cpu: &mut Cpu) {
                 let button = match value {
                     "east" => gamepad::BUTTON_EAST,
                     "start" => gamepad::BUTTON_START,
+                    "west" => gamepad::BUTTON_WEST,
+                    "north" => gamepad::BUTTON_NORTH,
+                    "back" => gamepad::BUTTON_BACK,
+                    "lb" => gamepad::BUTTON_LEFT_SHOULDER,
+                    "ls" => gamepad::BUTTON_LEFT_STICK,
+                    "rs" => gamepad::BUTTON_RIGHT_STICK,
                     _ => gamepad::BUTTON_SOUTH,
                 };
                 println!("pad {value} at {:?}", cpu.host.pointer);
